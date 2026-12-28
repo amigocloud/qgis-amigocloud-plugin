@@ -1,39 +1,29 @@
-# This file contains metadata for your plugin. Since 
-# version 2.0 of QGIS this is the proper way to supply 
-# information about a plugin. The old method of 
-# embedding metadata in __init__.py will 
-# is no longer supported since version 2.0.
-
-# This file should be included when you package your plugin.# Mandatory items:
-
 [general]
 name=AmigoCloud
-qgisMinimumVersion=3.0
-description=AmigoCloud
-version=0.18
+qgisMinimumVersion=3.28
+qgisMaximumVersion=4.99
+description=Check out AmigoCloud datasets, edit them in QGIS and check your changes back in
+about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits.
+version=2.0.1
 author=AmigoCloud
 email=victor@amigocloud.com
-
-about=The AmigoCloud plugin allows to connect QGIS to AmigoCloud backend using AmigoCloud GDAL data source
-
-tracker=https://github.com/amigocloud/qgis-amigocloud-plugin/issues/
 repository=https://github.com/amigocloud/qgis-amigocloud-plugin
-# End of mandatory metadata
-
-# Recommended items:
-
-# Uncomment the following line and add your changelog:
-# changelog=
-
-# Tags are comma separated with spaces allowed
-tags=webservice, web, wfs, wms, gis
-
-homepage=http://plugins.qgis.org/plugins/qgis-amigocloud-plugin/
+tracker=https://github.com/amigocloud/qgis-amigocloud-plugin/issues
+homepage=https://github.com/amigocloud/qgis-amigocloud-plugin
 category=Web
-icon=img/icon.png
-# experimental flag
-# experimental=False
-
-# deprecated flag (applies to the whole plugin, not just a single version)
+icon=icon.png
+tags=amigocloud, vector, editing, offline, sync, checkout
+experimental=True
 deprecated=False
-
+changelog=
+    2.0.1
+    - Works with QGIS 4 as well as QGIS 3.28 and newer
+    - Fixes a crash after closing a project or moving a layer that has unsent changes
+    - Projects opened from another QGIS profile use that profile's own checked-out copy
+    2.0
+    - Log in with email and password, or use a token
+    - New panel that lists the datasets of an AmigoCloud project
+    - Check out a dataset, or only the area in the map, as a local copy
+    - Review and check in your changes, with conflicts resolved field by field
+    - Follows columns added, changed or removed on AmigoCloud
+    - No longer needs the AmigoCloud GDAL driver and no longer sends usage data
