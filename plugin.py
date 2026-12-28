@@ -1,4 +1,5 @@
 """The plugin object QGIS loads: a button that shows or hides the panel."""
+import html
 import os
 
 from qgis.core import Qgis
@@ -55,7 +56,7 @@ class AmigoCloudPlugin:
         """A project was opened whose local copies are not on this computer."""
         bar = self.iface.messageBar()
         if len(names) == 1:
-            text = "“%s” is not checked out on this computer." % names[0]
+            text = "“%s” is not checked out on this computer." % html.escape(names[0])
         else:
             text = "%d layers are not checked out on this computer." % len(names)
         message = bar.createMessage("AmigoCloud", text + " Check out the dataset again to use it.")

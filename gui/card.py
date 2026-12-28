@@ -11,7 +11,7 @@ from qgis.PyQt.QtWidgets import (
 from . import theme
 from .widgets import (
     ElidedLabel, IconLabel, ThinProgress, ago, button, change_words, draw_flags, icon_button,
-    plural, set_font, set_property)
+    literal, plural, set_font, set_property)
 
 CHECK_OUT_TIP = ("Copies the dataset to this computer so you can edit it.\n"
                  "It is not locked: other people can still edit it on AmigoCloud.")
@@ -324,7 +324,7 @@ class DatasetCard(QFrame):
         }
         for name, (shown, tone, tip) in flags.items():
             self.flags[name].setVisible(bool(shown))
-            self.flags[name].setToolTip(tip)
+            self.flags[name].setToolTip(literal(tip))
             self.flags[name].show_icon(name, tone)
 
     def _tooltip(self, status):
@@ -345,7 +345,7 @@ class DatasetCard(QFrame):
     def _add(self, menu, icon, text, action, enabled=True, tip=""):
         item = menu.addAction(theme.icon(icon), text)
         item.setEnabled(enabled)
-        item.setToolTip(tip)
+        item.setToolTip(literal(tip))
         item.triggered.connect(lambda *_: self.requested.emit(self.ds, action))
 
     def area_menu(self):

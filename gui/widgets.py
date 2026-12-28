@@ -1,4 +1,5 @@
 """Small shared widgets and wording helpers."""
+import html
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -69,6 +70,14 @@ def value_text(value, names=None):
     return str(value)
 
 
+def literal(text):
+    """Text for a tooltip or the second line of a message box. Qt reads those as HTML when they
+    look like it, and what other people typed must be shown, not run: an image could be loaded."""
+    if "<" not in text and "&" not in text:
+        return text
+    return '<span style="white-space: pre-wrap">%s</span>' % html.escape(text)
+
+
 OWN_COLUMNS_LOST = ("Deleted rows come back without the values of columns that exist only in "
                     "your copy.")
 
@@ -137,7 +146,7 @@ class ElidedLabel(QLabel):
 
     def event(self, event):
         if event.type() == QEvent.Type.ToolTip:
-            self.setToolTip(self.text() if self._elided() != self.text() else "")
+            self.setToolTip(literal(self.text()) if self._elided() != self.text() else "")
         return super().event(event)
 
 
@@ -179,7 +188,7 @@ class ValueLabel(QLabel):
         self.full = text
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setProperty("tone", tone)
-        self.setToolTip(text)
+        self.setToolTip(literal(text))
         self.setMinimumWidth(40)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
@@ -319,7 +328,7 @@ def question(parent, title, text, yes, no="Cancel", danger=False):
     box.setWindowTitle("AmigoCloud")
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(title)
-    box.setInformativeText(text)
+    box.setInformativeText(literal(text))
     box.yes = box.addButton(yes, QMessageBox.ButtonRole.DestructiveRole if danger
                             else QMessageBox.ButtonRole.AcceptRole)
     box.no = box.addButton(no, QMessageBox.ButtonRole.RejectRole)
@@ -345,6 +354,6 @@ def save_first(controller, ds, name, parent):
     if not saved:
         box = QMessageBox(QMessageBox.Icon.Warning, "AmigoCloud",
                           "Your edits could not be saved", parent=parent)
-        box.setInformativeText(message)
+        box.setInformativeText(literal(message))
         box.exec()
     return saved

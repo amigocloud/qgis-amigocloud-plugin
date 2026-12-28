@@ -17,8 +17,9 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from qgis.PyQt.QtCore import QEvent, QObject, Qt, pyqtSignal
-    from qgis.PyQt.QtGui import QColor, QKeyEvent, QPainter, QPalette, QPixmap
+    from qgis.PyQt.QtCore import QEvent, QObject, QPoint, Qt, pyqtSignal
+    from qgis.PyQt.QtGui import (
+        QColor, QHelpEvent, QKeyEvent, QPainter, QPalette, QPixmap, QTextDocument)
     from qgis.PyQt.QtWidgets import (
         QAbstractButton, QApplication, QLabel, QLineEdit, QMainWindow, QToolButton,
         QTreeWidgetItemIterator, QWidget)
@@ -35,7 +36,7 @@ from gui.checkin_dialog import CheckinDialog
 from gui.conflict_dialog import ConflictDialog
 from gui.connect_page import recognise
 from gui.dock import AmigoDock, updates_message
-from gui.widgets import ago, question, value_text
+from gui.widgets import ElidedLabel, ago, literal, question, value_text
 
 ROOT = Path(__file__).parent.parent
 FAKE_TOKEN = "E:" + "Ab1" * 12 + "xy"
@@ -1205,6 +1206,55 @@ class ConflictTest(GuiCase):
         for pair in dialog.groups.values():
             for choice in pair.values():
                 self.assertGreaterEqual(choice.height(), choice.sizeHint().height())
+
+
+class LiteralTest(GuiCase):
+    """What other people typed is shown as it is. Qt would read it as HTML and load the image."""
+    EVIL = '<img src="//evil.example/x.png">\nA & B'
+
+    def assert_literal(self, tips):
+        found = [tip for tip in tips if "evil.example" in tip]
+        self.assertTrue(found)
+        for tip in found:
+            document = QTextDocument()
+            document.setHtml(tip)
+            self.assertNotIn("<img", tip)
+            self.assertEqual(document.toPlainText(), self.EVIL)
+
+    def test_plain_text_stays_as_it_is(self):
+        self.assertEqual(literal("One line\nand another"), "One line\nand another")
+
+    def test_review(self):
+        self.controller.changes[1] = [Change(uid(1), "U", [
+            FieldChange(self.EVIL, self.EVIL, self.EVIL, self.EVIL)], False, self.EVIL,
+            error=self.EVIL, fid=1)]
+        dialog = self.dialog(CheckinDialog, 1)
+        item = next(iter(dialog._change_items()))
+        dialog._fill_row(item)
+        line = item.child(item.childCount() - 1)
+        self.assert_literal([item.toolTip(0)] + [line.toolTip(i) for i in range(3)])
+        self.assertNotIn("<img", item.child(0).toolTip(0))
+
+    def test_conflicts(self):
+        self.controller.conflicting[2] = [Conflict(uid(20), "edited", self.EVIL, [
+            ConflictField(self.EVIL, self.EVIL, self.EVIL + "1", self.EVIL + "2")], fid=20)]
+        dialog = self.dialog(ConflictDialog, 2)
+        tips = [w.toolTip() for w in dialog.findChildren(QWidget)]
+        self.assertTrue([tip for tip in tips if "evil.example" in tip])
+        self.assertFalse([tip for tip in tips if "<img" in tip])
+
+    def test_projects_shortened_lines_and_questions(self):
+        controller = FakeController(state="ready", project="")
+        controller.known_projects = [{"id": 7, "name": self.EVIL}]
+        page = self.dock(controller).connect_page
+        short = ElidedLabel(self.EVIL)
+        self.addCleanup(self._drop, short)
+        short.resize(30, 20)
+        QApplication.sendEvent(short, QHelpEvent(QEvent.Type.ToolTip, QPoint(1, 1), QPoint(1, 1)))
+        box = question(None, self.EVIL, self.EVIL, "Yes")
+        self.addCleanup(self._drop, box)
+        self.assert_literal([page.projects.item(0).toolTip(), short.toolTip(),
+                             box.informativeText()])
 
 
 class RulesTest(GuiCase):

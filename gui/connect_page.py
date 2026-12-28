@@ -8,7 +8,8 @@ from qgis.PyQt.QtWidgets import (
 from . import theme
 from ._compat import AmigoError, parse_connection
 from .widgets import (
-    Notice, ThinProgress, button, field, icon_button, label, plain, set_property, tint_buttons)
+    Notice, ThinProgress, button, field, icon_button, label, literal, plain, set_property,
+    tint_buttons)
 
 DEFAULT_HOST = "app.amigocloud.com"
 ACCESS = {"R": "view only", "C": "view only in QGIS", "E": "can edit", "A": "administrator"}
@@ -234,7 +235,7 @@ class ConnectPage(QScrollArea):
         self.projects.clear()
         for project in sorted(projects, key=lambda p: plain(_field(p, "name"))):
             item = QListWidgetItem(theme.icon("map"), _field(project, "name"))
-            item.setToolTip(_field(project, "name"))
+            item.setToolTip(literal(_field(project, "name")))
             item.setData(Qt.ItemDataRole.UserRole, _field(project, "id"))
             self.projects.addItem(item)
         self._filter_projects(self.filter.text())

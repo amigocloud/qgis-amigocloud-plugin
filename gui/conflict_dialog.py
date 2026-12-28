@@ -7,8 +7,8 @@ from qgis.PyQt.QtWidgets import (
 from . import theme
 from ._compat import AmigoError
 from .widgets import (
-    ElidedLabel, IconLabel, Notice, ValueLabel, button, fit_lines, label, plain_scroll_area,
-    plural, save_first, value_text)
+    ElidedLabel, IconLabel, Notice, ValueLabel, button, fit_lines, label, literal,
+    plain_scroll_area, plural, save_first, value_text)
 
 INTRO = {
     "edited": "You and someone else changed the same fields of this row. Choose which value to "
@@ -40,7 +40,7 @@ class ChoiceButton(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(96)
         self.setAccessibleName(name)
-        self.setToolTip(text)
+        self.setToolTip(literal(text))
         self.toggled.connect(self._mark)
 
     def _mark(self, on):
@@ -218,7 +218,7 @@ class ConflictDialog(theme.Themed, QDialog):
 
     def _title_label(self, field):
         result = ValueLabel(self._title(field))
-        result.setToolTip("" if field.is_geometry else field.column)
+        result.setToolTip("" if field.is_geometry else literal(field.column))
         return result
 
     def _grid(self, titles):

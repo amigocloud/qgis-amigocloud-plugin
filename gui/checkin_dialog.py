@@ -9,7 +9,8 @@ from . import theme, widgets
 from ._compat import AmigoError
 from .widgets import (
     OWN_COLUMNS_LOST, IconLabel, Notice, ThinProgress, button, change_words, fit_lines,
-    has_own_columns, label, plain_scroll_area, plural, save_first, size, tint_buttons, value_text)
+    has_own_columns, label, literal, plain_scroll_area, plural, save_first, size, tint_buttons,
+    value_text)
 
 ID = Qt.ItemDataRole.UserRole
 GROUPS = (("I", "Added", "added"), ("U", "Edited", "edited"), ("D", "Deleted", "deleted"))
@@ -245,7 +246,7 @@ class CheckinDialog(theme.Themed, QDialog):
     def _row_item(self, change, icon):
         item = QTreeWidgetItem([change.label or "Row without a name"])
         item.setData(0, ID, change.amigo_id)
-        item.setToolTip(0, item.text(0))
+        item.setToolTip(0, literal(item.text(0)))
         if change.can_be_saved:
             item.setCheckState(0, Qt.CheckState.Unchecked if change.amigo_id in self.unticked
                                else Qt.CheckState.Checked)
@@ -285,17 +286,17 @@ class CheckinDialog(theme.Themed, QDialog):
         for color, text in reasons:
             reason = QTreeWidgetItem(item)
             reason.setForeground(0, QBrush(color))
-            reason.setToolTip(0, text)
+            reason.setToolTip(0, literal(text))
             reason.setFirstColumnSpanned(True)
             self.reasons.append((reason, text))
         for title, tip, *sides in self._lines(change):
             line = QTreeWidgetItem(item, [title])
-            line.setToolTip(0, tip)
+            line.setToolTip(0, literal(tip))
             line.setForeground(0, QBrush(c.muted))
             for index, text in enumerate(sides, 1):
                 if text is not None:
                     line.setText(index, text.replace("\n", " "))
-                    line.setToolTip(index, text)
+                    line.setToolTip(index, literal(text))
                     if text in (value_text(None), value_text("")):
                         line.setForeground(index, QBrush(c.muted))
 
