@@ -12,13 +12,15 @@ normal QGIS tools, and check your changes back in.
   column. When both changed the same value, you choose.
 - **Columns stay in step.** Columns added, changed or removed on AmigoCloud are followed, and your
   layer keeps its style. Project administrators can also add a column made in QGIS to AmigoCloud.
+- **Related records.** When datasets are linked on AmigoCloud, the form of a row lists the rows
+  linked to it, and you choose a linked row by its name.
 
 Checking out does not lock a dataset: other people can keep editing it.
 
 ## Requirements
 
-QGIS 3.28 or newer, including QGIS 4. So far it has been tested with QGIS 3.40, 3.44 and 4.4 on
-Linux. The AmigoCloud GDAL driver is not needed.
+QGIS 3.40 or newer, including QGIS 4. So far it has been tested with QGIS 3.40, 3.44 and 4.4 on
+Linux. Older versions cannot save yes/no fields from the form. The AmigoCloud GDAL driver is not needed.
 
 ## Install
 
@@ -44,6 +46,22 @@ in from one of the two and continue there; the copies do not follow each other.
 
 While the panel is open it looks for updates every 30 seconds. It only tells you about them; your
 copy changes when you click **Get updates**.
+
+### Related records
+
+Links between datasets are made on AmigoCloud, and the plugin turns them into QGIS relations. Both
+datasets have to be checked out: the menu of a dataset offers to check out the ones linked with it.
+If one of the two layers is not in the project, the form shows the id of the linked row instead of
+its name.
+
+- Rows you add can be linked right away. Check in the dataset they link *to* first; AmigoCloud
+  does not accept a link to a row it does not have.
+- Deleting a row does not change the rows linked to it in QGIS. AmigoCloud does that when you check
+  in: it empties their link, or deletes them if the link is required. The review tells you when
+  rows will be deleted. Then click **Get updates** on the other dataset.
+- Photos and other files attached to rows are not included.
+
+### Dates and empty values
 
 Dates with a time are stored in UTC, and the form shows the time zone of each value. A time typed
 into an empty field is in the time zone of your computer, and is converted when you save it.

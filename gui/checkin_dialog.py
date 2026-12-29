@@ -359,7 +359,9 @@ class CheckinDialog(theme.Themed, QDialog):
             left = able - len(ticked)
             self.summary.setText("Will send %s.%s" % (
                 change_words(*counts), " %s stays here." % plural(left, "change") if left == 1
-                else " %s stay here." % plural(left, "change") if left else ""))
+                else " %s stay here." % plural(left, "change") if left else "")
+                + (" AmigoCloud also deletes the rows linked to the deleted ones in %s."
+                   % " and ".join(row.deletes_in) if counts[2] and row and row.deletes_in else ""))
         self.send_button.setText("Check in %s" % plural(len(ticked), "change")
                                  if ticked else "Check in")
         self.send_button.setEnabled(bool(ticked) and allowed and not self._running)

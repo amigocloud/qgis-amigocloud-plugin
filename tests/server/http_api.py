@@ -260,6 +260,9 @@ class Handler(BaseHTTPRequestHandler):
                 return Reply(200, {"schema": ds.columns})
             if action == "/states/master":
                 return Reply(200, {"master": state.master(ds.id)})
+            if action == "/relationships":
+                return self.page("/projects/%d/datasets/%d/relationships" % (project, ds.id),
+                                 params, state.relationships(ds))
             if action == "/style":
                 return Reply(200, {"style": ds.style})
         raise not_found()

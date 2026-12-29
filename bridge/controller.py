@@ -71,6 +71,8 @@ class DatasetRow:
     last_updated: str = ""
     thumbnail: Optional[QPixmap] = None
     checked_at: Optional[datetime] = None   # when it was last compared with AmigoCloud
+    linked: List[str] = field(default_factory=list)     # datasets to check out with this one
+    deletes_in: List[str] = field(default_factory=list)     # ... that lose rows with this one
     can_cancel: bool = False                # the running operation can be stopped
     stopping: bool = False                  # ... and the user asked for that
     kept_columns: List[str] = field(default_factory=list)   # local, by the user's choice
@@ -84,6 +86,7 @@ class LocalCopy:
     schema: object
     counts: store.Counts
     local_columns: List[str]
+    links: list = field(default_factory=list)
 
     @property
     def ready(self):
@@ -107,7 +110,8 @@ def read_local(path):
         if meta.get("state") != "ready":
             return LocalCopy(path, meta, checkout.schema, store.Counts(), [])
         return LocalCopy(path, meta, checkout.schema, checkout.counts(),
-                         [column.name for column in checkout.local_columns()])
+                         [column.name for column in checkout.local_columns()],
+                         checkout.links())
 
 
 class Controller(QObject):
@@ -158,6 +162,11 @@ class Controller(QObject):
         self._edit_timer.setInterval(100)
         self._edit_timer.timeout.connect(self._read_edited)
 
+        self._relate_timer = QTimer(self)
+        self._relate_timer.setSingleShot(True)
+        self._relate_timer.setInterval(0)
+        self._relate_timer.timeout.connect(layers.relate)
+
         project = QgsProject.instance()
         project.layersAdded.connect(self._on_layers_added)
         project.layersWillBeRemoved.connect(self._on_layers_removed)
@@ -204,6 +213,7 @@ class Controller(QObject):
         self._generation += 1
         self._poll_timer.stop()
         self._edit_timer.stop()
+        self._relate_timer.stop()
         for operation in self._operations.values():
             self._unlock(operation)
         self._operations = {}
@@ -518,9 +528,35 @@ class Controller(QObject):
             last_updated=info.last_updated if info else "",
             thumbnail=details[2],
             checked_at=self._compared.get(ds),
+            linked=[self._infos[other].name for other in self._linked(ds)],
+            deletes_in=self._deletes_in(ds, mine),
             can_cancel=bool(operation and operation.kind in _STOPPABLE),
             stopping=bool(operation and operation.stopping),
             kept_columns=list(kept))
+
+    def _linked(self, ds):
+        """Datasets linked with a local copy that are not on this computer themselves."""
+        mine = self._local.get(ds)
+        if mine is None or not mine.ready:
+            return []
+        found = {column.related_to for column in mine.schema.data_columns}
+        for link in mine.links:
+            found |= {link.parent, link.child}
+        return sorted((other for other in found if other in self._infos
+                       and other not in self._operations
+                       and not (other in self._local and self._local[other].ready)),
+                      key=lambda other: self._infos[other].name.casefold())
+
+    def _deletes_in(self, ds, mine):
+        """Names of the datasets where AmigoCloud deletes the rows linked to a deleted one."""
+        found = {link.child: link.child_name for link in (mine.links if mine else ())
+                 if link.required and link.parent == ds}
+        for other, local in self._local.items():    # also when the links are not known yet
+            if other in self._infos and local.ready and any(
+                    c.related_to == ds and not c.nullable for c in local.schema.data_columns):
+                found[other] = self._infos[other].name
+        found.pop(ds, None)
+        return sorted(found.values(), key=str.casefold)
 
     def _read_only_reason(self, info, mine):
         permission = self.permission or (mine.meta.get("permission") if mine else "") or ""
@@ -657,10 +693,30 @@ class Controller(QObject):
     def pending(self, ds):
         """A short read of the local file, so it answers at once. Raises AmigoError
         if the file cannot be read: that is not the same as no changes."""
-        return self._read(ds, lambda checkout: checkout.pending())
+        return self._name_links(ds, self._read(ds, lambda checkout: checkout.pending()),
+                                ("before", "after"))
 
     def conflicts(self, ds):
-        return self._read(ds, lambda checkout: checkout.conflicts())
+        return self._name_links(ds, self._read(ds, lambda checkout: checkout.conflicts()),
+                                ("base", "mine", "theirs"))
+
+    def _name_links(self, ds, items, sides):
+        """Show the name of a linked row, as the layer's form does, and not its id."""
+        local = self._local.get(ds)
+        parents = {c.name: c.related_to for c in local.schema.data_columns
+                   if c.related_to} if items else {}
+        for column, parent in parents.items():
+            fields = [f for item in items for f in item.fields if f.column == column]
+            ids = {getattr(f, side) for f in fields for side in sides} - {None, ""}
+            names = {amigo_id: "Row %s" % str(amigo_id)[:8] for amigo_id in ids}
+            try:
+                names.update(self._read(parent, lambda checkout, ids=ids: checkout.labels(ids))
+                             or {})
+            except errors.AmigoError as exc:
+                log(exc.message)        # only the names are missing
+            for f in fields:
+                f.names = names
+        return items
 
     def _read(self, ds, question):
         local = self._local.get(ds)
@@ -902,6 +958,7 @@ class Controller(QObject):
                 style = []      # only looks; QGIS picks a colour
             with store.Checkout.open(path) as checkout:
                 checkout.set_meta(style=json.dumps(style), owner_only=int(info.owner_only))
+                sync.note_links(client, checkout)
             return count
 
         def after(job):
@@ -909,6 +966,11 @@ class Controller(QObject):
             self._show_layer(ds)
 
         self._operate(ds, "check_out", work, after)
+
+    def check_out_linked(self, ds):
+        """Check out the datasets linked with this one that are not here yet."""
+        for other in self._linked(ds):
+            self.check_out(other)
 
     def open_layer(self, ds):
         try:
@@ -918,8 +980,10 @@ class Controller(QObject):
 
     def get_updates(self, ds):
         def work(job, client, checkout):
-            return sync.get_updates(client, checkout, progress=job.progress_to,
-                                    cancelled=job.cancelled)
+            result = sync.get_updates(client, checkout, progress=job.progress_to,
+                                      cancelled=job.cancelled)
+            sync.note_links(client, checkout)
+            return result
 
         def after(job):
             self._remote[ds] = (0, 0, 0, False)
@@ -1069,6 +1133,7 @@ class Controller(QObject):
                 layers.reopen(layer, local.path)
             if not layers.follow_columns(layer, local.schema):
                 layers.reload_data(layer)
+        layers.relate()
 
     def _match_layers(self):
         """Layers of this project that were already open: columns, rights, badge."""
@@ -1086,6 +1151,7 @@ class Controller(QObject):
                 layers.follow_columns(layer, local.schema)
                 layer.setReadOnly(not can_edit)
             self._show_badges(ds)
+        layers.relate()
 
     def _show_layer(self, ds):
         """Bring the dataset's layer into view, adding it if needed."""
@@ -1107,6 +1173,7 @@ class Controller(QObject):
                 local.schema, row.can_edit, style, local.meta.get("display_field") or "")
             if layer is None:
                 raise errors.AmigoError("QGIS could not open the local copy.")
+            layers.relate()
             self._show_badges(ds)
         node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
         if node is not None:
@@ -1222,8 +1289,10 @@ class Controller(QObject):
                     and layers.identity(layer)[:2] == self._key:
                 self._watch(layer)
                 self._show_badges(layers.identity(layer)[2])
+        self._relate_timer.start()      # not now: a project may be half read
 
     def _on_layers_removed(self, layer_ids):
+        layers.relate(going=layer_ids)
         for layer_id in layer_ids:
             self._unwatch(layer_id)
             self._badges.remove(layer_id)
@@ -1240,6 +1309,8 @@ class Controller(QObject):
                     layers.reopen(layer, path)
             elif not layer.isValid():
                 missing.append(layer.name())
+        layers.relate()
+        self._relate_timer.start()      # QGIS reads the relations of the file after this
         if missing:
             self.layersMissing.emit(missing)
         self._scan()

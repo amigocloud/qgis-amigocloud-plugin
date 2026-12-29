@@ -11,7 +11,7 @@ recovery after a crash or a lost connection is the ordinary code path:
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import List, Optional, Tuple
 
 from . import sqlgen
@@ -313,6 +313,17 @@ def _by_id(client, checkout, ids, cancelled=_never):
         yield done, (rows, [i for i in part if i not in found])
 
 
+def note_links(client, checkout):
+    """Remember which datasets this one is linked with. Nothing depends on it."""
+    try:
+        found = client.links(checkout.meta["dataset_id"])
+    except Cancelled:
+        raise
+    except AmigoError:
+        return
+    checkout.set_meta(links=json.dumps([asdict(link) for link in found]))
+
+
 # -- conflicts ---------------------------------------------------------------
 
 def resolve(checkout, amigo_id, choices):
@@ -565,7 +576,8 @@ class _CheckIn:
         text = (error.detail or error.message).strip().split("\n")[0]
         if text.startswith("ERROR:"):
             text = text[6:].strip()
-        text = explain(text, self.columns.values(), snap.values)
+        names = {link.parent: link.parent_name for link in self.checkout.links()}
+        text = explain(text, self.columns.values(), snap.values, names)
         self.checkout.set_error(snap.amigo_id, text)
         self.result.rejected.append((snap.amigo_id, text))
 

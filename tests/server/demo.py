@@ -58,7 +58,7 @@ def seed(server):
     for i in range(120):
         x, y = west + (i % 12) * 0.002, south + (i // 12) * 0.002
         ring = [(x, y), (x + .0018, y), (x + .0018, y + .0018), (x, y + .0018), (x, y)]
-        parcels.append({"code": "P-%04d" % i, "area_m2": 38000 + i / 3.0, "owners": rnd.randint(1, 5),
+        parcels.append({"amigo_id": "%032x" % (i + 1), "code": "P-%04d" % i, "area_m2": 38000 + i / 3.0, "owners": rnd.randint(1, 5),
                         "geom": "POLYGON((%s))" % ",".join("%r %r" % p for p in ring)})
     add("Parcels", [
         {"name": "code", "type": "string", "max_length": 10, "nullable": False},
@@ -69,11 +69,13 @@ def seed(server):
 
     add("Inspections", [
         {"name": "inspector", "type": "string"},
+        {"name": "parcel", "type": "string", "alias": "Parcel", "max_length": 32,
+         "related_to": ids["Parcels"]},
         {"name": "day", "type": "date"},
         {"name": "start_time", "type": "time"},
         {"name": "tags", "type": "string_array"},
         {"name": "notes", "type": "string"},
-    ], [{"inspector": rnd.choice(["Inés", "Tom", "Zoë"]), "day": "2026-12-%02d" % (i % 28 + 1),
+    ], [{"inspector": rnd.choice(["Inés", "Tom", "Zoë"]), "parcel": "%032x" % (i % 7 + 1), "day": "2026-12-%02d" % (i % 28 + 1),
          "start_time": "%02d:15:00" % (i % 24), "tags": ["a", "b"][:i % 3],
          "notes": "Visit %d" % i} for i in range(1, 41)])
 

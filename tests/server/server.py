@@ -324,7 +324,7 @@ class TestServer:
     def delete_dataset(self, ds_id):
         with self.lock:
             ds = self._datasets.pop(ds_id)
-        self._run("DROP TABLE " + ds.table)
+        self._run("DROP TABLE %s CASCADE" % ds.table)
 
     def set_info(self, ds_id, **info):
         """Change fields of the dataset list, e.g. read_only=True."""
@@ -370,9 +370,12 @@ class TestServer:
         if col.get("default") == "SEQUENCE":
             return "%s %s%s" % (name, "bigserial" if col["type"] == "bigint" else "serial", not_null)
         default = self._default_sql(col)
-        return "%s %s%s%s%s" % (
+        related = ' REFERENCES dataset_%d ("amigo_id") ON DELETE %s' % (
+            col["related_to"], "SET NULL" if col["nullable"] else "CASCADE"
+        ) if col.get("related_to") else ""
+        return "%s %s%s%s%s%s" % (
             name, self._type_sql(ds, col), " DEFAULT " + default if default else "", not_null,
-            " UNIQUE" if col["name"] == "amigo_id" else "")
+            " UNIQUE" if col["name"] == "amigo_id" else "", related)
 
     def _insert(self, ds, rows):
         if not rows:
@@ -555,6 +558,17 @@ class TestServer:
         }
         info.update(ds.info)
         return info
+
+    def relationships(self, ds):
+        """What /relationships lists: links with other datasets, in both directions."""
+        with self.lock:
+            return [{"id": child.id * 1000 + i, "is_join": False, "primary_key": "amigo_id",
+                     "primary_dataset_id": parent.id, "primary_dataset_name": parent.name,
+                     "foreign_dataset_id": child.id, "foreign_dataset_name": child.name,
+                     "foreign_key": col["name"], "orphans_allowed": col["nullable"]}
+                    for child in self._datasets.values() for i, col in enumerate(child.columns)
+                    for parent in [self._datasets.get(col.get("related_to"))]
+                    if parent and ds in (parent, child)]
 
     def feature_count(self, ds):
         return self._run("SELECT count(*) FROM " + ds.table)[0][0][0]

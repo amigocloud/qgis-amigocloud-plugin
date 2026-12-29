@@ -7,7 +7,7 @@ from pathlib import Path
 from qgis.core import (
     QgsApplication, QgsDataProvider, QgsDefaultValue, QgsEditorWidgetSetup, QgsFieldConstraints,
     QgsFillSymbol, QgsLayerTree, QgsLineSymbol, QgsMarkerSymbol, QgsProject, QgsProviderRegistry,
-    QgsSingleSymbolRenderer, QgsVectorLayer, QgsWkbTypes)
+    QgsRelation, QgsSingleSymbolRenderer, QgsVectorLayer, QgsWkbTypes)
 from qgis.gui import QgsLayerTreeViewIndicator
 from qgis.PyQt.QtCore import QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
@@ -17,7 +17,11 @@ from ._compat import schema as schemas, store
 HOST, PROJECT, DATASET, COLUMNS, FORM = (
     "amigocloud/" + key for key in ("host", "project_id", "dataset_id", "columns", "form"))
 # Goes up when _widget() changes; layers from before then are set up again.
-FORM_VERSION = 2
+FORM_VERSION = 3
+RELATION = "amigocloud_"        # how the ids of our relations start
+# New rows get their id at once and not when they are saved, so that rows of other
+# datasets can be linked to them before that.
+_NEW_ID = "uuid('Id128')"
 # What the ValueMap widget stores for "no value".
 _NO_VALUE = "{2839923C-8B7D-419E-B84B-CA2FE9B80EC7}"
 _NOT_NULL = QgsFieldConstraints.Constraint.ConstraintNotNull
@@ -165,7 +169,8 @@ def follow_columns(layer, schema):
     """
     text = schema.to_json()
     if int(layer.customProperty(FORM, 1)) < FORM_VERSION:
-        configure(layer, [c.name for c in schema.columns if c.type in ("boolean", "time")], schema)
+        configure(layer, [c.name for c in schema.columns
+                          if c.type in ("boolean", "time") or c.name == "amigo_id"], schema)
         layer.setCustomProperty(FORM, FORM_VERSION)
     before = layer.customProperty(COLUMNS, "")
     if before == text:
@@ -218,7 +223,7 @@ def configure(layer, names, schema):
         kind, options = _widget(column)
         layer.setEditorWidgetSetup(index, QgsEditorWidgetSetup(kind, options))
 
-        preset = _preset(column) if writable else None
+        preset = _preset(column) if writable else _NEW_ID if name == "amigo_id" else None
         layer.setDefaultValueDefinition(index, QgsDefaultValue(preset or ""))
         # A value AmigoCloud fills in by itself may stay empty here.
         if writable and not column.nullable and column.default is None:
@@ -233,6 +238,79 @@ def configure(layer, names, schema):
             layer.setConstraintExpression(index, "")
             layer.removeFieldConstraint(index, _EXPRESSION)
     layer.setEditFormConfig(form)
+
+
+# -- links between datasets ---------------------------------------------------
+
+def relate(going=()):
+    """Make a QGIS relation of every link between two of our layers that are open.
+
+    The form of the linking row then offers the rows to link to, and the form of the
+    other row lists the rows linked to it. ``going``: ids of layers about to be removed.
+    Without its relation, the widget that picks a row empties the link whenever the form
+    is saved, so it has to go first.
+    """
+    project = QgsProject.instance()
+    manager = project.relationManager()
+    ours = [layer for layer in project.mapLayers().values()
+            if layer.id() not in going and is_checkout(layer)]
+    first = {}
+    for layer in ours:
+        if layer.isValid():
+            first.setdefault(identity(layer), layer)
+
+    wanted = {}
+    for layer in ours:
+        try:
+            columns = schemas.Schema.from_json(layer.customProperty(COLUMNS, "")).data_columns
+        except (ValueError, KeyError, TypeError):
+            continue
+        parents = {c.name: first.get(identity(layer)[:2] + (c.related_to,))
+                   for c in columns if c.related_to and layer.isValid()}
+        for column in columns:
+            index, parent = layer.fields().indexOf(column.name), parents.get(column.name)
+            relation = None
+            if parent is not None and index >= 0:
+                relation = QgsRelation()
+                relation.setId("%s%s_%s" % (RELATION, layer.id(), column.name))
+                several = list(parents.values()).count(parent) > 1
+                relation.setName("%s (%s)" % (layer.name(), column.label) if several
+                                 else layer.name())
+                relation.setReferencingLayer(layer.id())
+                relation.setReferencedLayer(parent.id())
+                relation.addFieldPair(column.name, "amigo_id")
+                wanted[relation.id()] = relation
+            if index >= 0:
+                _offer_rows(layer, index, column, relation, parent)
+
+    for old, relation in manager.relations().items():
+        if old.startswith(RELATION) and old not in wanted:
+            manager.removeRelation(old)
+    for new, relation in wanted.items():
+        if not _same_relation(manager.relation(new), relation):
+            manager.addRelation(relation)
+
+
+def _same_relation(one, other):
+    return one.isValid() and one.name() == other.name() and one.hasEqualDefinition(other)
+
+
+def _offer_rows(layer, index, column, relation, parent):
+    """Pick the linked row by its name while there is a relation, else show the bare id.
+    A widget that the user chose is left alone."""
+    setup = layer.editorWidgetSetup(index)
+    picks = setup.type() == "RelationReference"
+    mine = picks and str(setup.config().get("Relation", "")).startswith(RELATION)
+    if relation is None:
+        if mine:
+            layer.setEditorWidgetSetup(index, QgsEditorWidgetSetup(*_widget(column)))
+    elif mine or setup.type() == "TextEdit":
+        config = {"Relation": relation.id(), "AllowNULL": column.nullable, "OrderByValue": True,
+                  "ShowForm": False, "ShowOpenFormButton": True, "AllowAddFeatures": False,
+                  "MapIdentification": parent.isSpatial(), "FetchLimitActive": True,
+                  "FetchLimit": 100}
+        if not mine or setup.config() != config:
+            layer.setEditorWidgetSetup(index, QgsEditorWidgetSetup("RelationReference", config))
 
 
 def _rule(column):

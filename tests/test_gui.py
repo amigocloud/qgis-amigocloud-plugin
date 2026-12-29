@@ -69,6 +69,8 @@ class DatasetRow:
     can_cancel: bool = False
     stopping: bool = False
     kept_columns: list = field(default_factory=list)
+    linked: list = field(default_factory=list)
+    deletes_in: list = field(default_factory=list)
 
 
 class FakeController(QObject):
@@ -104,7 +106,7 @@ class FakeController(QObject):
         """Actions only record that they were asked for."""
         if name in ("connect_to", "log_in", "disconnect_account", "select_project", "refresh", "check_out",
                     "open_layer", "get_updates", "check_in", "resolve", "discard",
-                    "remove_checkout", "push_column", "keep_column_local", "zoom_to", "cancel",
+                    "remove_checkout", "push_column", "keep_column_local", "zoom_to", "cancel", "check_out_linked",
                     "cancel_connect", "forget_old_token"):
             return lambda *args, **options: self.calls.append((name,) + args + tuple(
                 options.values()))
@@ -609,6 +611,21 @@ class DockTest(GuiCase):
         controller.connectionChanged.emit()
         self.assertFalse(notice.isVisible())
 
+    def test_linked_datasets_are_offered(self):
+        self.controller.change(1, linked=["Visits"])
+        dock = self.dock()
+        self.controller.operationFinished.emit(1, "check_out", 5)
+        notice = dock.list_page.notice
+        self.assertIn("Its rows are linked with Visits.", notice.text.text())
+        self.assertEqual(notice.action.text(), "Check out Visits too")
+        notice.action.click()
+        self.assertEqual(self.controller.calls, [("check_out_linked", 1)])
+        self.controller.change(1, linked=["Photos", "Visits"])
+        self.controller.operationFinished.emit(1, "check_out", 5)
+        self.assertIn("linked with Photos and Visits.", notice.text.text())
+        self.assertIn("Check out 2 linked datasets",
+                      [a.text() for a in dock.list_page.cards[1].menu().actions()])
+
     def test_words_for_people_who_cannot_edit(self):
         controller = FakeController(every_state(), permission="COLLECT")
         dock = self.dock(controller)
@@ -983,6 +1000,37 @@ class CheckinTest(GuiCase):
         self.assertIn("can't be saved", dialog.summary.text())
         self.assertTrue(dialog.discard_button.isEnabled())
 
+    def test_names_of_linked_datasets_and_rows_are_plain_text(self):
+        evil = '<img src="//evil.example/x.png"> A & B'
+        self.controller.change(1, linked=[evil], deletes_in=[evil])
+        self.controller.changes[1] = [
+            Change(uid(1), "U", [FieldChange("tree", "Tree", uid(8), uid(9),
+                                             {uid(8): evil, uid(9): evil})], False, "Row", fid=1),
+            Change(uid(2), "D", [], False, "Row", fid=None)]
+        dialog = self.dialog(CheckinDialog, 1)
+        self.assertIn(evil, dialog.summary.text())
+        self.assertEqual(dialog.summary.textFormat(), Qt.TextFormat.PlainText)
+        item = next(i for i in dialog._change_items() if i.childCount())
+        dialog._fill_row(item)
+        for child in range(item.childCount()):
+            for column in range(3):
+                self.assertNotIn("<img", item.child(child).toolTip(column))
+        dock = self.dock()
+        self.controller.operationFinished.emit(1, "check_out", 5)
+        notice = dock.list_page.notice
+        self.assertIn(evil, notice.text.text())
+        self.assertEqual(notice.text.textFormat(), Qt.TextFormat.PlainText)
+        self.assertIn("A && B", notice.action.text())
+
+    def test_deleting_rows_that_others_need(self):
+        self.controller.change(1, deletes_in=["Visits"])
+        dialog = self.dialog(CheckinDialog, 1)
+        words = "AmigoCloud also deletes the rows linked to the deleted ones in Visits."
+        self.assertIn(words, dialog.summary.text())
+        dialog.unticked = {c.amigo_id for c in dialog.changes if c.op == "D"}
+        dialog._show_totals()
+        self.assertNotIn(words, dialog.summary.text())
+
     def test_labels_and_choices_are_shown_like_in_the_form(self):
         dialog = self.dialog(CheckinDialog, 1)
         line = list(dialog._change_items())[3].child(0)
@@ -1354,7 +1402,7 @@ class RulesTest(GuiCase):
                      "projects", "select_project", "refresh", "check_out", "open_layer",
                      "get_updates", "pending", "check_in", "conflicts", "resolve", "discard",
                      "remove_checkout", "push_column", "keep_column_local", "zoom_to",
-                     "needs_save", "save_edits", "cancel", "cancel_connect", "project_link",
+                     "check_out_linked", "needs_save", "save_edits", "cancel", "cancel_connect", "project_link",
                      "token_unprotected", "forget_old_token"):
             self.assertTrue(hasattr(controller.Controller, name), name)
 

@@ -7,7 +7,7 @@ from qgis.PyQt.QtWidgets import (
 
 from . import theme, widgets
 from ._compat import AmigoError
-from .card import DatasetCard
+from .card import DatasetCard, linked_words
 from .checkin_dialog import CheckinDialog, headline
 from .conflict_dialog import ConflictDialog
 from .connect_page import ConnectPage
@@ -508,6 +508,13 @@ class AmigoDock(theme.Themed, QDockWidget):
                     "You can view it in the map. Your access does not include editing it here.")
             if row.area_only:
                 text = "%s in this area of the map. %s" % (plural(size(result), "row"), text)
+            if row.linked:
+                notice.show_message(
+                    "%s is checked out" % row.name, "%s Its rows are linked with %s." % (
+                        text, " and ".join(filter(None, (", ".join(row.linked[:-1]),
+                                                         row.linked[-1])))),
+                    "accent", linked_words(row), lambda: self.run(ds, "check_out_linked"))
+                return
             notice.show_message("%s is checked out" % row.name, text)
         elif kind == "get_updates" and result is not None:
             title, text, tone = updates_message(row.name, result)
@@ -546,6 +553,8 @@ class AmigoDock(theme.Themed, QDockWidget):
             controller.check_out(ds)
         elif action == "check_out_area":
             controller.check_out(ds, extent_only=True)
+        elif action == "check_out_linked":
+            controller.check_out_linked(ds)
         elif action == "cancel":
             controller.cancel(ds)
         elif action == "open":

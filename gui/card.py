@@ -42,6 +42,12 @@ def updates_words(row):
     return plural(sum(row.remote), "update") + " from others"
 
 
+def linked_words(row):
+    """What the button says that checks out the datasets linked with this one."""
+    return ("Check out %s too" % row.linked[0].replace("&", "&&") if len(row.linked) == 1
+            else "Check out %d linked datasets" % len(row.linked))
+
+
 def describe(row):
     """The state to show: busy, then a problem, then what the dataset needs."""
     if row.busy:
@@ -370,6 +376,9 @@ class DatasetCard(QFrame):
         changes = row.pending.added + row.pending.edited + row.pending.deleted
         self._add(menu, "map", "Show in the map", "open")
         self._add(menu, "download", "Get updates", "get_updates")
+        if row.linked:
+            self._add(menu, "download", linked_words(row), "check_out_linked",
+                      tip="Then you can see and choose the rows that belong together")
         menu.addSeparator()
         if row.pending.conflicts:
             self._add(menu, "conflict", "Resolve conflicts…", "resolve")

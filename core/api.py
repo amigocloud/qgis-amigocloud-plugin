@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
 from .errors import (AmigoError, AuthError, BadRequest, Cancelled, NetworkError, NotFound,
                      PermissionDenied, ServerError, Throttled)
 from .login import CLIENT_ID, Login
-from .schema import Schema
+from .schema import DatasetLink, Schema
 from .sqlgen import MAX_PAGE, MAX_URL
 
 READ_ATTEMPTS = 3
@@ -262,6 +262,11 @@ class Client:
 
     def style(self, id):
         return self._get(self._path("/datasets/%d/style" % id)).get("style") or []
+
+    def links(self, id):
+        """Links with other datasets, in both directions."""
+        return [DatasetLink.from_api(item)
+                for item in self._pages(self._path("/datasets/%d/relationships" % id))]
 
     def image(self, url):
         """Bytes of a preview image. The token is only sent to our own host."""

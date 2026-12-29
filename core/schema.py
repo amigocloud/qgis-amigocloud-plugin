@@ -54,6 +54,7 @@ class Column:
     alias: Optional[str] = None
     choices: Optional[list] = None      # [{"code": .., "value": ..}]
     custom_type: Optional[str] = None
+    related_to: Optional[int] = None    # id of the dataset whose amigo_id it holds
     raw: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -62,7 +63,7 @@ class Column:
             value = item.get(key)
             return missing if value is None else bool(value)
 
-        length = item.get("max_length")
+        length, related = item.get("max_length"), str(item.get("related_to") or "")
         return cls(
             name=item["name"], type=item.get("type") or "<not supported>",
             nullable=flag("nullable", True), default=item.get("default"),
@@ -72,7 +73,8 @@ class Column:
             max_length=int(length) if length else None,
             geometry_type=item.get("geometry_type") or None,
             alias=item.get("alias") or None, choices=item.get("choices") or None,
-            custom_type=item.get("custom_type") or None, raw=dict(item))
+            custom_type=item.get("custom_type") or None,
+            related_to=int(related) if related.isdigit() else None, raw=dict(item))
 
     @property
     def label(self):
@@ -113,6 +115,24 @@ class Column:
     @property
     def is_multi(self):
         return (self.geometry_type or "").upper().startswith("MULTI")
+
+
+@dataclass
+class DatasetLink:
+    """Rows of ``child`` hold the amigo_id of a row of ``parent`` in ``column``.
+    ``required``: deleting the parent row deletes them too, else it empties the column."""
+    parent: int
+    parent_name: str
+    child: int
+    child_name: str
+    column: str
+    required: bool = False
+
+    @classmethod
+    def from_api(cls, item):
+        return cls(int(item["primary_dataset_id"]), str(item.get("primary_dataset_name") or ""),
+                   int(item["foreign_dataset_id"]), str(item.get("foreign_dataset_name") or ""),
+                   str(item["foreign_key"]), not item.get("orphans_allowed", True))
 
 
 class Schema:
@@ -172,7 +192,7 @@ class Schema:
 
 _FIELDS = ("name", "type", "nullable", "default", "auto_populate", "auto_update",
            "editable", "visible", "max_length", "geometry_type", "alias", "choices",
-           "custom_type")
+           "custom_type", "related_to")
 
 
 def _column_dict(col):
@@ -201,7 +221,7 @@ class SchemaDiff:
 
 
 _META = ("nullable", "default", "alias", "choices", "max_length", "editable",
-         "visible", "auto_populate", "auto_update", "custom_type")
+         "visible", "auto_populate", "auto_update", "custom_type", "related_to")
 
 
 def diff_schema(old, new):

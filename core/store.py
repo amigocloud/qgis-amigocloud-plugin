@@ -32,7 +32,7 @@ from typing import Any, List, Optional
 
 from . import geometry as geom
 from .errors import AmigoError, CheckoutBusy
-from .schema import Schema, diff_schema, to_local, values_equal
+from .schema import DatasetLink, Schema, diff_schema, to_local, values_equal
 
 FORMAT_VERSION = 1
 TRANSACTION_ROWS = 2000
@@ -653,6 +653,18 @@ class Checkout:
         if value not in (None, "") and not isinstance(value, bytes):
             return str(value)
         return "Row %d" % fid if fid is not None else "Row " + amigo_id[:8]
+
+    def labels(self, ids):
+        """{amigo_id: what people call the row}, also for rows deleted here."""
+        out = {}
+        for table, extra in (("ac_base", ()), ("data", ("_fid",))):
+            for amigo_id, (values, *fid) in self._rows(table, ids, extra).items():
+                out[amigo_id] = self._label(values, fid[0] if fid else None, amigo_id)
+        return out
+
+    def links(self):
+        """The links with other datasets, as note_links() left them."""
+        return [DatasetLink(**link) for link in json.loads(self.meta.get("links") or "[]")]
 
     def pending_ids(self, ids=None):
         return [row[0] for row in self._pending(ids)]

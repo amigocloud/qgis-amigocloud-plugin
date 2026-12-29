@@ -39,9 +39,10 @@ try:
         QgsVectorLayer, QgsVectorLayerSimpleLabeling, QgsVectorLayerUtils)
     from qgis.gui import (
         QgsAttributeEditorContext, QgsAttributeForm, QgsGui, QgsLayerTreeView, QgsMapCanvas,
-        QgsMessageBar)
+        QgsMessageBar, QgsRelationEditorWidget, QgsRelationReferenceWidget)
     from qgis.PyQt.QtCore import QDate, QDateTime, QEvent, QSettings, QTime, QVariant
-    from qgis.PyQt.QtWidgets import QApplication, QDateTimeEdit, QMainWindow, QToolBar
+    from qgis.PyQt.QtWidgets import (
+        QApplication, QComboBox, QDateTimeEdit, QMainWindow, QToolBar)
 except ImportError:
     raise unittest.SkipTest("QGIS is not installed")
 
@@ -846,6 +847,306 @@ class ControllerTest(QgisCase):
         rows = self.server.sql("SELECT %s FROM %s WHERE amigo_id='%s'"
                                % (column, self.table, amigo_id))
         return rows[0][column] if rows else None
+
+    # -- datasets that are linked
+
+    def linked(self, required=False, columns=()):
+        """Visits: each row belongs to one of the trees. Tree 5 has none."""
+        self.visits = self.server.create_dataset("Visits", [
+            {"name": "note", "type": "string"},
+            {"name": "tree", "type": "string", "alias": "Tree", "max_length": 32,
+             "nullable": not required, "related_to": self.ds}] + list(columns), [
+            {"amigo_id": "%032x" % (900 + n), "note": "Visit %d" % n, "tree": ids(5)[n % 2]}
+            for n in range(4)])
+        self.addCleanup(lambda: self.visits in self.server._datasets
+                        and self.server.delete_dataset(self.visits))
+
+    def both(self, **more):
+        """Trees and its visits, checked out."""
+        self.linked(**more)
+        controller, trees = self.checked_out()
+        self.assertEqual(self.row(controller).linked, ["Visits"])
+        controller.check_out_linked(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.row(controller).linked, [])
+        return controller, trees, self.layer_of(self.visits)
+
+    def layer_of(self, ds):
+        from bridge import layers
+        layer, = layers.find(self.host, self.server.project_id, ds)
+        return layer
+
+    @staticmethod
+    def relations():
+        return list(QgsProject.instance().relationManager().relations().values())
+
+    def form(self, layer, feature):
+        form = QgsAttributeForm(layer, feature, QgsAttributeEditorContext())
+
+        def close():
+            form.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.addCleanup(close)
+        form.show()
+        return form
+
+    def picked(self, form, name=None):
+        """Wait until the box that picks a tree shows this name, or anything."""
+        def shown():
+            words = [box.currentText() for widget in
+                     form.findChildren(QgsRelationReferenceWidget)
+                     for box in widget.findChildren(QComboBox)]
+            return name in words if name else any(words)
+        wait(shown, 5, "the name of the linked row")
+        pump(0.2)
+
+    def widget(self, layer, name="tree"):
+        return layer.editorWidgetSetup(layer.fields().indexOf(name)).type()
+
+    def visit(self, number=0):
+        return self.server.sql("SELECT tree, note FROM dataset_%d WHERE amigo_id = '%032x'"
+                               % (self.visits, 900 + number))
+
+    def test_linked_rows_are_shown_and_chosen(self):
+        controller, trees, visits = self.both()
+        relation, = self.relations()
+        self.assertTrue(relation.isValid())
+        self.assertEqual(relation.name(), "Visits")
+        self.assertEqual((relation.referencedLayer(), relation.referencingLayer()),
+                         (trees, visits))
+        first = next(trees.getFeatures("amigo_id = '%s'" % ids(1)[0]))
+        self.assertEqual(sorted(f["note"] for f in relation.getRelatedFeatures(first)),
+                         ["Visit 0", "Visit 2"])
+        self.assertTrue(self.form(trees, first).findChildren(QgsRelationEditorWidget))
+
+        visits.startEditing()
+        visit = next(visits.getFeatures("note = 'Visit 0'"))
+        form = self.form(visits, visit)
+        self.picked(form, "Tree 0")
+        form.changeAttribute("note", "Edited")
+        self.assertTrue(form.save())
+        self.assertEqual(visits.getFeature(visit.id())["tree"], ids(1)[0])
+        box, = [box for widget in form.findChildren(QgsRelationReferenceWidget)
+                for box in widget.findChildren(QComboBox) if box.currentText()]
+        wait(lambda: box.count() == 6, 5, "the list of trees")
+        self.assertEqual([box.itemText(i) for i in range(box.count())],
+                         ["NULL"] + ["Tree %d" % n for n in range(5)])
+        box.setCurrentIndex(4)
+        self.assertTrue(form.save())
+        self.assertTrue(visits.commitChanges(), visits.commitErrors())
+        self.idle(controller)
+
+        change, = controller.pending(self.visits)
+        shown = {f.column: f.names for f in change.fields}["tree"]
+        self.assertEqual((shown[ids(1)[0]], shown[ids(5)[3]]), ("Tree 0", "Tree 3"))
+        controller.check_in(self.visits)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.visit(), [{"tree": ids(5)[3], "note": "Edited"}])
+
+    def test_new_row_with_new_linked_rows(self):
+        """All added before anything is saved, and checked in in the wrong order first."""
+        controller, trees, visits = self.both()
+        trees.startEditing()
+        visits.startEditing()
+        tree = QgsVectorLayerUtils.createFeature(
+            trees, QgsGeometry.fromWkt("POINT(9 1)"), {trees.fields().indexOf("name"): "New tree"})
+        self.assertRegex(tree["amigo_id"], "^[0-9a-f]{32}$")
+        self.assertTrue(trees.addFeature(tree))
+        visit = QgsVectorLayerUtils.createFeature(
+            visits, QgsGeometry(), {visits.fields().indexOf("note"): "First visit",
+                                    visits.fields().indexOf("tree"): tree["amigo_id"]})
+        self.assertTrue(visits.addFeature(visit))
+        for layer in (visits, trees):
+            self.assertTrue(layer.commitChanges(), layer.commitErrors())
+        self.idle(controller)
+
+        controller.check_in(self.visits)
+        self.idle(controller)
+        change, = controller.pending(self.visits)
+        self.assertEqual(change.error, "“Tree” links to a row that is not on AmigoCloud. If you "
+                                       "added that row in QGIS, check in “Trees” first.")
+        for ds in (self.ds, self.visits):
+            controller.check_in(ds)
+            self.idle(controller)
+        self.assertEqual(controller.pending(self.visits), [])
+        self.assertEqual(self.server.sql(
+            "SELECT t.name FROM dataset_%d v JOIN %s t ON t.amigo_id = v.tree WHERE note = "
+            "'First visit'" % (self.visits, self.table)), [{"name": "New tree"}])
+
+    def test_links_survive_without_the_other_layer(self):
+        """The widget of QGIS that picks a row empties the link if its relation is gone."""
+        controller, trees, visits = self.both()
+        self.assertEqual(self.widget(visits), "RelationReference")
+        visits.startEditing()
+        opened = self.form(visits, next(visits.getFeatures("note = 'Visit 0'")))
+        self.picked(opened)
+        QgsProject.instance().removeMapLayer(trees.id())
+        self.idle(controller)
+        self.assertEqual((self.relations(), self.widget(visits)), ([], "TextEdit"))
+        later = self.form(visits, next(visits.getFeatures("note = 'Visit 1'")))
+        for form in (opened, later):
+            form.changeAttribute("note", "Edited")
+            self.assertTrue(form.save())
+        self.assertEqual(sorted(f["tree"] for f in visits.getFeatures("note = 'Edited'")),
+                         ids(5)[:2])
+        self.assertTrue(visits.commitChanges(), visits.commitErrors())
+
+        controller.open_layer(self.ds)
+        self.assertEqual((len(self.relations()), self.widget(visits)), (1, "RelationReference"))
+
+    def test_relations_in_a_project_file(self):
+        controller, trees, visits = self.both()
+        project, saved = QgsProject.instance(), str(HOME / "linked.qgs")
+        self.assertTrue(project.write(saved))
+        for _ in range(3):
+            project.clear()
+            self.assertTrue(project.read(saved))
+            self.idle(controller)
+            relation, = self.relations()
+            self.assertTrue(relation.isValid())
+            self.assertEqual(self.widget(self.layer_of(self.visits)), "RelationReference")
+        self.assertFalse(project.isDirty())
+
+        project.clear()
+        os.rename(self.path, self.path + ".away")       # the copy of the trees is gone
+        self.assertTrue(project.read(saved))
+        self.assertEqual(self.widget(self.layer_of(self.visits)), "TextEdit")
+        self.idle(controller)
+        self.assertEqual((self.relations(), self.widget(self.layer_of(self.visits))),
+                         ([], "TextEdit"))
+        os.rename(self.path + ".away", self.path)
+
+    def test_links_that_come_and_go_on_the_server(self):
+        controller, trees, visits = self.both()
+        self.server.alter_column(self.visits, "tree", related_to=None)
+        self.server.add_column(self.visits, {"name": "other", "type": "string",
+                                             "related_to": self.ds})
+        self.server.add_column(self.visits, {"name": "third", "type": "string",
+                                             "related_to": self.ds})
+        self.server.settle()
+        controller.get_updates(self.visits)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual({r.name() for r in self.relations()},
+                         {"Visits (other)", "Visits (third)"})
+        self.assertEqual([self.widget(visits, name) for name in ("tree", "other", "third")],
+                         ["TextEdit", "RelationReference", "RelationReference"])
+
+    def test_deleting_a_row_that_others_need(self):
+        controller, trees, visits = self.both(required=True)
+        self.assertEqual(self.row(controller).deletes_in, ["Visits"])
+        self.assertEqual(self.row(controller, self.visits).deletes_in, [])
+        trees.startEditing()
+        trees.deleteFeature(next(trees.getFeatures("amigo_id = '%s'" % ids(1)[0])).id())
+        self.assertTrue(trees.commitChanges())
+        self.assertEqual(visits.featureCount(), 4, "QGIS leaves this to AmigoCloud")
+        self.idle(controller)
+        controller.check_in(self.ds)
+        self.idle(controller)
+        controller.get_updates(self.visits)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual(sorted(f["note"] for f in visits.getFeatures()), ["Visit 1", "Visit 3"])
+
+    def test_link_to_a_row_outside_the_area(self):
+        self.linked()
+        controller = self.controller()
+        self.iface.canvas.setExtent(QgsRectangle(0.5, 0, 10, 2))    # without Tree 0
+        controller.check_out(self.ds, extent_only=True)
+        controller.check_out(self.visits)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        visits = self.layer_of(self.visits)
+        visits.startEditing()
+        visit = next(visits.getFeatures("note = 'Visit 0'"))
+        form = self.form(visits, visit)
+        self.picked(form)
+        form.changeAttribute("note", "Edited")
+        self.assertTrue(form.save())
+        self.assertEqual(visits.getFeature(visit.id())["tree"], ids(1)[0])
+        self.assertTrue(visits.commitChanges(), visits.commitErrors())
+
+    def test_dataset_linked_with_itself(self):
+        self.server.add_column(self.ds, {"name": "mother", "type": "string",
+                                         "related_to": self.ds})
+        controller, trees = self.checked_out()
+        self.assertEqual(self.row(controller).linked, [])
+        relation, = self.relations()
+        self.assertTrue(relation.isValid())
+        self.edit(trees, ids(2)[1], mother=ids(1)[0])
+        trees.startEditing()
+        form = self.form(trees, next(trees.getFeatures("amigo_id = '%s'" % ids(2)[1])))
+        self.picked(form, "Tree 0")
+        trees.rollBack()
+        self.idle(controller)
+        controller.check_in(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.on_server(ids(2)[1], "mother"), ids(1)[0])
+
+    def test_names_of_linked_rows_in_a_conflict(self):
+        controller, trees, visits = self.both()
+        visit = "%032x" % 900
+        self.edit(visits, visit, tree=ids(5)[2])
+        self.server.sql("UPDATE dataset_%d SET tree='%s' WHERE amigo_id='%s'"
+                        % (self.visits, ids(5)[3], visit))
+        self.server.settle()
+        self.idle(controller)
+        controller.get_updates(self.visits)
+        self.idle(controller)
+        field, = controller.conflicts(self.visits)[0].fields
+        self.assertEqual([field.names[value] for value in (field.base, field.mine, field.theirs)],
+                         ["Tree 0", "Tree 2", "Tree 3"])
+
+    def test_other_dataset_removed_from_the_computer(self):
+        controller, trees, visits = self.both()
+        controller.remove_checkout(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual((self.relations(), self.widget(visits)), ([], "TextEdit"))
+        self.assertEqual(self.row(controller, self.visits).linked, ["Trees"])
+        self.edit(visits, "%032x" % 900, tree=ids(5)[2])
+        self.idle(controller)
+        change, = controller.pending(self.visits)
+        self.assertEqual(change.fields[0].names, {ids(5)[0]: "Row 00000000",
+                                                  ids(5)[2]: "Row 00000000"})
+
+    def test_delete_that_the_server_refuses(self):
+        controller, trees, visits = self.both()
+        self.server.sql("CREATE TABLE keeper (v varchar REFERENCES dataset_%d (amigo_id))"
+                        % self.visits)
+        self.addCleanup(self.server.sql, "DROP TABLE keeper")
+        self.server.sql("INSERT INTO keeper VALUES ('%032x')" % 900)
+        visits.startEditing()
+        visits.deleteFeature(next(visits.getFeatures("note = 'Visit 0'")).id())
+        self.assertTrue(visits.commitChanges())
+        self.idle(controller)
+        controller.check_in(self.visits)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        change, = controller.pending(self.visits)
+        self.assertIn("violates foreign key constraint", change.error)
+
+    def test_warning_before_the_links_are_known(self):
+        """Copies made by 2.0.1 have no list of links until they get updates."""
+        from core.store import Checkout
+        controller, trees, visits = self.both(required=True)
+        with Checkout.open(self.path) as checkout:
+            checkout.set_meta(links=None)
+        controller.refresh()
+        self.idle(controller)
+        self.assertEqual(self.row(controller).deletes_in, ["Visits"])
+
+    def test_picker_that_the_user_changed(self):
+        controller, trees, visits = self.both()
+        index = visits.fields().indexOf("tree")
+        visits.setEditorWidgetSetup(index, QgsEditorWidgetSetup("UniqueValues", {}))
+        controller.refresh()
+        self.idle(controller)
+        QgsProject.instance().removeMapLayer(trees.id())
+        self.idle(controller)
+        self.assertEqual(self.widget(visits), "UniqueValues")
 
     # -- connection
 
@@ -1779,7 +2080,7 @@ class PackageTest(unittest.TestCase):
         general = dict(metadata["general"])
         self.assertEqual((general["version"], general["qgisminimumversion"],
                           general["qgismaximumversion"], general["experimental"]),
-                         ("2.0.1", "3.28", "4.99", "True"))
+                         ("2.1.0", "3.40", "4.99", "True"))
         for key in ("name", "description", "about", "author", "email", "repository", "tracker"):
             self.assertTrue(general[key])
         self.assertTrue((self.plugins / "qgis-amigocloud-plugin" / general["icon"]).exists())

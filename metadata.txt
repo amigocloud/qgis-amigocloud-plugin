@@ -1,10 +1,10 @@
 [general]
 name=AmigoCloud
-qgisMinimumVersion=3.28
+qgisMinimumVersion=3.40
 qgisMaximumVersion=4.99
 description=Check out AmigoCloud datasets, edit them in QGIS and check your changes back in
 about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits.
-version=2.0.1
+version=2.1.0
 author=AmigoCloud
 email=support@amigocloud.com
 repository=https://github.com/amigocloud/qgis-amigocloud-plugin
@@ -16,8 +16,13 @@ tags=amigocloud, vector, editing, offline, sync, checkout
 experimental=True
 deprecated=False
 changelog=
+    2.1.0
+    - Related records: links between AmigoCloud datasets become QGIS relations
+    - Choose the linked row by its name, and see the rows linked to it in its form
+    - Offers to check out the linked datasets too
+    - Needs QGIS 3.40 or newer: older versions cannot save yes/no fields from the form
     2.0.1
-    - Works with QGIS 4 as well as QGIS 3.28 and newer
+    - Works with QGIS 4 as well as QGIS 3
     - Fixes a crash after closing a project or moving a layer that has unsent changes
     - Projects opened from another QGIS profile use that profile's own checked-out copy
     2.0
