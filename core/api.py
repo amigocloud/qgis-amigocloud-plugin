@@ -4,12 +4,15 @@ An API token travels in every URL, so nothing here puts a URL, or an exception
 raised by the HTTP library, into an error that leaves this module. The token of
 a login goes in a header instead, and only to our own host.
 """
+import hashlib
 import http.client
 import json
+import os
 import socket
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from typing import Dict, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
@@ -25,6 +28,7 @@ BACKOFF = (0.5, 1.5)        # seconds before the 2nd and 3rd attempt
 READ_TIMEOUT = 60
 WRITE_TIMEOUT = 120
 LOGIN_TIMEOUT = 15
+CHUNK = 4 * 1024 * 1024      # AmigoCloud takes at most 20 MB in one request
 LOGIN_ENDED = "Your AmigoCloud login has ended. Log in again."
 
 
@@ -133,6 +137,18 @@ class DatasetInfo:
             table_name=text("table_name"), display_field=text("display_field"),
             related_table_count=int(item.get("related_table_count") or 0),
             feature_count=item.get("feature_count"), raw=dict(item))
+
+
+@dataclass
+class GalleryInfo:
+    """Photos that belong to the rows of a dataset."""
+    id: int
+    name: str
+    master_state: Optional[str] = None
+
+    @classmethod
+    def from_api(cls, item):
+        return cls(int(item["id"]), str(item.get("name") or ""), _state(item.get("master_state")))
 
 
 def _state(value):
@@ -295,6 +311,58 @@ class Client:
         return self._post(self._path("/datasets/%d/submit_change" % ds),
                           {"change": json.dumps(change)}).get("job")
 
+    # -- photos --------------------------------------------------------------
+
+    def galleries(self, id):
+        """The photo galleries of a dataset."""
+        return [GalleryInfo.from_api(item)
+                for item in self._pages(self._path("/datasets/%d/related_tables" % id))
+                if item.get("type") == "gallery"]
+
+    def gallery_columns(self, gallery):
+        """Names of the columns: older galleries have fewer."""
+        return [c["name"] for c in self._get("/related_tables/%d/schema" % gallery)["schema"]]
+
+    def photo(self, gallery, row, amigo_id, filename, size=""):
+        """Bytes of a photo. ``size``: "medium" for a smaller picture; that of a file
+        that is not a picture is a symbol."""
+        return self.image("%s/related_tables/%d/files/%s/%s/%s%s" % (
+            self.connection.base_url, gallery, row, amigo_id, quote(filename, safe=""),
+            "?%s=" % size if size else ""))
+
+    def add_photo(self, gallery, row, amigo_id, path, filename, facts=None, sent=None):
+        """Send a file in parts. Returns the name AmigoCloud gave it.
+
+        Nothing is saved before the last request. After an unknown outcome look for
+        ``amigo_id``: sending it again would store the file twice.
+        """
+        whole, upload, done = os.path.getsize(path), None, 0
+        root, digest = "/related_tables/%d/chunked_upload" % gallery, \
+            hashlib.md5(usedforsecurity=False)
+        with open(path, "rb") as file:
+            while done < whole:
+                part = file.read(CHUNK)
+                if not part:
+                    raise AmigoError("The file changed while it was being sent.")
+                digest.update(part)
+                upload = self._post_form(
+                    root, {"upload_id": upload} if upload else {}, part,
+                    {"Content-Range": "bytes %d-%d/%d" % (done, done + len(part) - 1, whole)}
+                )["upload_id"]
+                done += len(part)
+                if sent:
+                    sent(done, whole)
+        return self._post_form(root + "/complete", dict(
+            facts or {}, upload_id=upload, md5=digest.hexdigest(), source_amigo_id=row,
+            amigo_id=amigo_id, filename=filename)).get("filename") or filename
+
+    def delete_photo(self, gallery, amigo_id):
+        """Raises NotFound if it was gone already."""
+        self._check_cancelled()
+        self._json(self._send(
+            "DELETE", self._url("/related_tables/%d/entries" % gallery, {"amigo_id": amigo_id}),
+            None, {"Accept": "application/json"}, WRITE_TIMEOUT))
+
     # -- SQL -----------------------------------------------------------------
 
     def select(self, sql):
@@ -401,6 +469,23 @@ class Client:
             "POST", self._url(path), json.dumps(payload).encode("ascii"),
             {"Accept": "application/json", "Content-Type": "application/json"}, WRITE_TIMEOUT)
         return self._json(response)
+
+    def _post_form(self, path, fields, file=None, headers=None):
+        """A form with fields and perhaps a file, as multipart/form-data."""
+        self._check_cancelled()
+        mark, parts = uuid.uuid4().hex, []
+        for name, value in fields.items():
+            parts.append(b'Content-Disposition: form-data; name="%s"\r\n\r\n%s'
+                         % (name.encode("ascii"), str(value).encode("utf-8")))
+        if file is not None:
+            parts.append(b'Content-Disposition: form-data; name="datafile"; filename="file"\r\n'
+                         b"Content-Type: application/octet-stream\r\n\r\n" + file)
+        line = b"--" + mark.encode("ascii")
+        body = b"".join(line + b"\r\n" + part + b"\r\n" for part in parts) + line + b"--\r\n"
+        return self._json(self._send(
+            "POST", self._url(path), body, dict(
+                headers or {}, Accept="application/json", **{
+                    "Content-Type": "multipart/form-data; boundary=" + mark}), WRITE_TIMEOUT))
 
     def _json(self, response):
         body = self._checked(response).body

@@ -98,6 +98,8 @@ class Network(QObject):
         manager = QgsNetworkAccessManager.instance()
         if exchange.method == "GET":
             reply = manager.get(request)
+        elif exchange.method == "DELETE":
+            reply = manager.deleteResource(request)
         else:
             reply = manager.post(request, QByteArray(exchange.body or b""))
         # The timeout of QGIS itself would write the URL, with the token, to the
@@ -145,7 +147,7 @@ class QgisTransport:
         self._feedback = feedback
 
     def request(self, method, url, body, headers, timeout):
-        if method not in ("GET", "POST"):
+        if method not in ("GET", "POST", "DELETE"):
             raise ValueError("Unsupported method " + method)
         exchange = _Exchange(method, url, body, headers, timeout)
         self._network.ask(exchange)

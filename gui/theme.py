@@ -192,12 +192,15 @@ QProgressBar[kind="thin"] { background: @line; border: none; border-radius: 2px;
   min-height: 4px; max-height: 4px; height: 4px; padding: 0; margin: 0; }
 QProgressBar[kind="thin"]::chunk { background: @fill; border-radius: 2px; }
 
-QTreeWidget[kind="checks"]::indicator { width: 14px; height: 14px; border: 1px solid @muted;
-  border-radius: 3px; background: @surface; }
-QTreeWidget[kind="checks"]::indicator:checked { border: none; width: 16px; height: 16px;
-  image: url("@folder/on.svg"); }
-QTreeWidget[kind="checks"]::indicator:indeterminate { border: none; width: 16px; height: 16px;
-  image: url("@folder/some.svg"); }
+QCheckBox[kind="tick"] { color: @text; background: transparent; spacing: 6px; }
+QTreeWidget[kind="checks"]::indicator, QCheckBox[kind="tick"]::indicator {
+  width: 14px; height: 14px; border: 1px solid @muted; border-radius: 3px; background: @surface; }
+QCheckBox[kind="tick"]::indicator:focus { border-color: @focus; }
+QTreeWidget[kind="checks"]::indicator:checked, QCheckBox[kind="tick"]::indicator:checked {
+  border: none; width: 16px; height: 16px; image: url("@folder/on.svg"); }
+QTreeWidget[kind="checks"]::indicator:indeterminate,
+QCheckBox[kind="tick"]::indicator:indeterminate {
+  border: none; width: 16px; height: 16px; image: url("@folder/some.svg"); }
 
 #notice { background: @accent_wash; border: none; border-bottom: 1px solid @line; }
 #notice[tone="warning"] { background: @warning_wash; }

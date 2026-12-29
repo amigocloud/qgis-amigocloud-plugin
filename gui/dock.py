@@ -7,14 +7,14 @@ from qgis.PyQt.QtWidgets import (
 
 from . import theme, widgets
 from ._compat import AmigoError
-from .card import DatasetCard, linked_words
+from .card import AREA_TIP, CHECK_OUT_TIP, DatasetCard, can_be_picked, linked_words
 from .checkin_dialog import CheckinDialog, headline
 from .conflict_dialog import ConflictDialog
 from .connect_page import ConnectPage
 from .widgets import (
     OWN_COLUMNS_LOST, ElidedLabel, IconLabel, Notice, ThinProgress, ago, button, change_words,
-    field, has_own_columns, icon_button, label, plain, plain_scroll_area, plural, save_first,
-    size, tint_buttons)
+    field, has_own_columns, icon_button, label, literal, names_words, plain, plain_scroll_area,
+    plural, save_first, set_property, size, split_button, tick_box, tint_buttons)
 
 PERMISSIONS = {"READ": "can view", "COLLECT": "view only in QGIS", "EDIT": "can edit",
                "ADMIN": "administrator"}
@@ -23,7 +23,7 @@ PERMISSIONS = {"READ": "can view", "COLLECT": "view only in QGIS", "EDIT": "can 
 class Section(QWidget):
     """A heading with a count, and the cards below it."""
 
-    def __init__(self, title):
+    def __init__(self, title, action=None):
         super().__init__()
         self.heading = QFrame()
         self.heading.setObjectName("section")
@@ -34,6 +34,9 @@ class Section(QWidget):
         row.setContentsMargins(12, 6, 12, 6)
         row.addWidget(self.title)
         row.addStretch(1)
+        if action is not None:
+            row.addWidget(action)
+            row.addSpacing(6)
         row.addWidget(self.count)
         self.hint = label(tone="muted", scale=0.92, wrap=True)
         self.hint.setContentsMargins(12, 10, 12, 12)
@@ -89,6 +92,70 @@ class MessagePage(QWidget):
         self.icon.show_icon(self._icon)
 
 
+class PickBar(QFrame):
+    """Below the list while several datasets are being chosen."""
+
+    def __init__(self, on_all, on_start, on_cancel):
+        super().__init__()
+        self._on_start = on_start
+        self.setObjectName("footer")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.all = tick_box("Select all", lambda: on_all(self.all.isChecked()))
+        self.count = label(tone="muted")
+        self.start = button("Check out", "primary", CHECK_OUT_TIP, lambda: on_start(False))
+        set_property(self.start, "joined", "true")
+        self.split = split_button("Other ways to check out", lambda: self.menu().popup(
+            self.split.mapToGlobal(self.split.rect().topLeft())))
+        self.cancel = button("Cancel", on_click=on_cancel)
+        top = QHBoxLayout()
+        top.addWidget(self.all)
+        top.addStretch(1)
+        top.addWidget(self.count)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(0)
+        buttons.addWidget(self.start)
+        buttons.addWidget(self.split)
+        buttons.addSpacing(8)
+        buttons.addWidget(self.cancel)
+        buttons.addStretch(1)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(12, 8, 12, 10)
+        column.setSpacing(8)
+        column.addLayout(top)
+        column.addLayout(buttons)
+        self.areas = False
+        self.hide()
+
+    def show_picked(self, picked, seen, seen_picked, areas):
+        """``seen``: how many datasets the search leaves in the list. ``areas``: some of
+        the chosen ones are on the map."""
+        self.areas = areas
+        self.all.setText("Select all")
+        self.all.setTristate(0 < seen_picked < seen)
+        self.all.setCheckState(
+            Qt.CheckState.Checked if seen and seen_picked == seen else
+            Qt.CheckState.PartiallyChecked if seen_picked else Qt.CheckState.Unchecked)
+        self.all.setEnabled(bool(seen))
+        self.count.setText("%s selected" % format(picked, ","))
+        self.start.setText("Check out %s" % format(picked, ",") if picked else "Check out")
+        self.start.setAccessibleName("Check out %s" % plural(picked, "dataset"))
+        self.start.setEnabled(bool(picked))
+        self.split.setEnabled(bool(picked))
+
+    def menu(self):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for icon, text, tip, area in (
+                ("download", "Everything", CHECK_OUT_TIP, False),
+                ("area", "Only the area in the map", AREA_TIP, True)):
+            item = menu.addAction(theme.icon(icon), text)
+            item.setToolTip(literal(tip))
+            item.setEnabled(self.areas or not area)
+            item.triggered.connect(lambda *_, area=area: self._on_start(area))
+        return menu
+
+
 class ListPage(QWidget):
     """Header, messages, search, the dataset list and the footer."""
 
@@ -96,6 +163,7 @@ class ListPage(QWidget):
         super().__init__()
         self.controller = controller
         self.cards = {}
+        self.picked = None      # ids, while several datasets are being chosen
 
         logo = QLabel()
         picture = QPixmap(str(theme.LOGO))
@@ -147,7 +215,10 @@ class ListPage(QWidget):
         self.mine.hint.setText(
             "Nothing here yet. Check out a dataset to edit it like any other layer. Other people "
             "can keep editing it on AmigoCloud, and you can get their changes at any time.")
-        self.others = Section("Available")
+        self.pick_button = button("Select several", on_click=self.start_picking,
+                                  tooltip="Choose datasets to check out together")
+        self.others = Section("Available", self.pick_button)
+        self.pick_bar = PickBar(self.pick_all, self.check_out_picked, self.stop_picking)
         self.list = QFrame()
         self.list.setObjectName("surface")
         self.list.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -182,6 +253,7 @@ class ListPage(QWidget):
         layout.addWidget(self.offline)
         layout.addWidget(self.notice)
         layout.addWidget(self.body, 1)
+        layout.addWidget(self.pick_bar)
         layout.addWidget(foot)
 
     # --- content ---
@@ -226,6 +298,7 @@ class ListPage(QWidget):
                     card = self.cards[row.id] = DatasetCard(row.id)
                     card.requested.connect(on_request)
                     card.moved.connect(on_move)
+                    card.picked.connect(self._on_picked)
                 card.show_row(row)
                 if section.cards.indexOf(card) != position:
                     section.cards.insertWidget(position, card)
@@ -239,20 +312,73 @@ class ListPage(QWidget):
         if card is None or row is None or bool(row.checked_out) != bool(card.row.checked_out):
             return False
         card.show_row(row)
+        if self.picked is not None and not can_be_picked(row):
+            self.picked.discard(ds)
+        self._show_picked()
         return True
+
+    # --- choosing several ---
+
+    def _can_pick(self):
+        return [card for card in self.cards.values() if can_be_picked(card.row)]
+
+    def start_picking(self):
+        self.picked = set()
+        self.apply_filter()
+        self.focus_first()
+
+    def stop_picking(self):
+        self.picked = None
+        self.apply_filter()
+
+    def pick_all(self, on):
+        """Tick or untick what the search leaves in the list; the rest stays as it is."""
+        seen = {card.ds for card in self._can_pick() if not card.isHidden()}
+        self.picked = self.picked | seen if on else self.picked - seen
+        self._show_picked()
+
+    def _on_picked(self, ds, on):
+        if self.picked is not None:
+            (self.picked.add if on else self.picked.discard)(ds)
+            self._show_picked()
+
+    def check_out_picked(self, area_only):
+        order = sorted(self.picked, key=lambda ds: (plain(self.cards[ds].row.name), ds))
+        self.stop_picking()
+        self.notice.hide()
+        self.controller.check_out_several(order, area_only)
+
+    def _show_picked(self):
+        picking, able = self.picked is not None, self._can_pick()
+        for card in self.cards.values():
+            card.pick(picking, picking and card.ds in self.picked)
+        self.pick_button.setVisible(not picking and len(able) > 1)
+        self.pick_bar.setVisible(picking)
+        if picking:
+            seen = {card.ds for card in able if not card.isHidden()}
+            self.pick_bar.show_picked(
+                len(self.picked), len(seen), len(seen & self.picked),
+                any(self.cards[ds].row.geo != "table" for ds in self.picked))
 
     def apply_filter(self, *_):
         words = plain(self.search.text()).split()
         shown = {self.mine: 0, self.others: 0}
+        picking = self.picked is not None
+        if picking:
+            self.picked &= {card.ds for card in self._can_pick()}
+            if not self._can_pick():
+                self.picked, picking = None, False      # nothing left to choose from
         for card in self.cards.values():
             name = plain(card.row.name)
-            match = all(word in name for word in words)
+            match = all(word in name for word in words) and not (
+                picking and card.row.checked_out)
             card.setVisible(match)
             shown[self.mine if card.row.checked_out else self.others] += match
         for section, count in shown.items():
             section.count.setText(format(count, ","))
             section.setVisible(count > 0)
-        if not words and self.cards and not shown[self.mine]:
+        self._show_picked()
+        if not words and self.cards and not shown[self.mine] and not picking:
             self.mine.setVisible(True)
             self.mine.count.setText("")
         self.mine.hint.setVisible(not words and not shown[self.mine])
@@ -366,6 +492,7 @@ class AmigoDock(theme.Themed, QDockWidget):
         controller.progress.connect(self._on_progress)
         controller.operationFinished.connect(self._on_finished)
         controller.failed.connect(self._on_failed)
+        controller.severalFinished.connect(self._on_several)
         self.clock = QTimer(self)
         self.clock.setInterval(30000)
         self.clock.timeout.connect(self._on_clock)
@@ -511,8 +638,7 @@ class AmigoDock(theme.Themed, QDockWidget):
             if row.linked:
                 notice.show_message(
                     "%s is checked out" % row.name, "%s Its rows are linked with %s." % (
-                        text, " and ".join(filter(None, (", ".join(row.linked[:-1]),
-                                                         row.linked[-1])))),
+                        text, names_words(row.linked)),
                     "accent", linked_words(row), lambda: self.run(ds, "check_out_linked"))
                 return
             notice.show_message("%s is checked out" % row.name, text)
@@ -540,6 +666,29 @@ class AmigoDock(theme.Themed, QDockWidget):
                                     "be saved." % plural(len(result.set_aside), "edit"), "warning")
             else:
                 notice.show_message(title)
+
+    def _on_several(self, result):
+        """Several datasets were checked out in one go."""
+        names = {row.id: row.name for row in self.controller.datasets()}
+
+        def words(ids):
+            return names_words(sorted((names[ds] for ds in ids if ds in names), key=plain))
+        done, lines = size(result.done), []
+        if done:
+            lines.append("Edit them like any other layer. When you are done, check in your "
+                         "changes from here.")
+        if result.empty:
+            lines.append("Nothing in this area of the map: %s." % words(result.empty))
+        if result.failed:
+            lines.append("Not checked out: %s. The reason is shown on %s." % (
+                words(result.failed), "each one" if len(result.failed) > 1 else "it"))
+        if result.problem and result.stopped:
+            lines.append("Not started: %s." % words(result.stopped))
+        if not done and not lines:
+            return      # the user stopped all of them
+        self.list_page.notice.show_message(
+            "%s checked out" % (plural(done, "dataset") if done else "No dataset was"),
+            " ".join(lines), "warning" if result.failed or result.empty else "accent")
 
     # --- what the user asks for ---
 

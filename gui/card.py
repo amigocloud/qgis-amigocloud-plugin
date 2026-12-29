@@ -5,13 +5,12 @@ from collections import namedtuple
 from qgis.PyQt.QtCore import QRect, QRectF, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QPainter, QPainterPath, QPen
 from qgis.PyQt.QtWidgets import (
-    QBoxLayout, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QToolButton, QVBoxLayout,
-    QWidget)
+    QBoxLayout, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import theme
 from .widgets import (
     ElidedLabel, IconLabel, ThinProgress, ago, button, change_words, draw_flags, icon_button,
-    literal, plural, set_font, set_property)
+    literal, plural, set_font, set_property, split_button, tick_box)
 
 CHECK_OUT_TIP = ("Copies the dataset to this computer so you can edit it.\n"
                  "It is not locked: other people can still edit it on AmigoCloud.")
@@ -36,6 +35,11 @@ def geometry_words(row):
     if row.feature_count is None:
         return {"row": "Table"}.get(one, one.capitalize() + "s")
     return plural(row.feature_count, one)
+
+
+def can_be_picked(row):
+    """Can it be one of several datasets to check out?"""
+    return not row.checked_out and not row.busy
 
 
 def updates_words(row):
@@ -185,20 +189,28 @@ class StatusText(QLabel):
 
 
 class DatasetCard(QFrame):
-    """Emits `requested(ds, action)`; the dock decides what an action does."""
+    """Emits `requested(ds, action)`; the dock decides what an action does.
+
+    While several datasets are being chosen it has a box to tick and no other buttons,
+    and emits `picked(ds, ticked)`."""
 
     requested = pyqtSignal(int, str)
+    picked = pyqtSignal(int, bool)
     moved = pyqtSignal(object, int)
 
     def __init__(self, ds, parent=None):
         super().__init__(parent)
         self.ds = ds
         self.row = self.status = None
+        self.picking = False
         self.setObjectName("card")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
+        self.tick = tick_box()
+        self.tick.toggled.connect(lambda on: self.picked.emit(self.ds, on))
+        self.tick.hide()
         self.tile = GeometryTile()
         self.name = ElidedLabel(bold=True)
         self.flags = {}
@@ -207,15 +219,8 @@ class DatasetCard(QFrame):
         self.text = StatusText()
         self.text.setMinimumWidth(40)  # it wraps instead of widening the panel
         self.main = button("", on_click=self.run_primary)
-        self.split = QToolButton()
-        self.split.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        self.split.setProperty("kind", "split")
-        self.split.setProperty("glyph", "chevron")
-        self.split.setIconSize(theme.ICON_SIZE)
-        self.split.setToolTip("Other ways to check out")
-        self.split.setAccessibleName("Other ways to check out")
-        self.split.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.split.clicked.connect(lambda *_: self._popup(self.area_menu(), self.split))
+        self.split = split_button("Other ways to check out",
+                                  lambda: self._popup(self.area_menu(), self.split))
         self.progress = ThinProgress()
         self.cancel = button("Cancel", on_click=lambda: self.requested.emit(self.ds, "cancel"))
 
@@ -250,6 +255,7 @@ class DatasetCard(QFrame):
         outer = QHBoxLayout(self)
         outer.setContentsMargins(*MARGINS)
         outer.setSpacing(TILE_GAP)
+        outer.addWidget(self.tick, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addWidget(self.tile, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(column, 1)
 
@@ -259,6 +265,9 @@ class DatasetCard(QFrame):
             return  # the usual case when the whole list is checked again
         self.row, self.status = row, status
         busy = status.kind == "busy"
+        picking = self.picking and can_be_picked(row)
+        self.tick.setVisible(picking)
+        self.tick.setAccessibleName("Select %s" % row.name)
         self.tile.show_row(row)
         self.name.setText(row.name)
         self._words = status.text
@@ -267,13 +276,13 @@ class DatasetCard(QFrame):
         self.status_icon.setVisible(bool(status.icon))
         if status.icon:
             self.status_icon.show_icon(status.icon, status.tone)
-        self.main.setVisible(not busy)
+        self.main.setVisible(not busy and not picking)
         self.main.setText(status.caption)
         self.main.setToolTip(self._tooltip(status))
         self.main.setAccessibleName("%s %s" % (status.caption, row.name))
         set_property(self.main, "kind", "primary" if status.primary else "plain")
         split = status.action == "check_out" and row.geo != "table"
-        self.split.setVisible(split and not busy)
+        self.split.setVisible(split and not busy and not picking)
         set_property(self.main, "joined", "true" if split else "false")
         self.split.setIcon(theme.icon("chevron"))
         self.cancel.setVisible(busy and row.can_cancel)
@@ -284,9 +293,20 @@ class DatasetCard(QFrame):
         self.more.setIcon(theme.icon("more"))
         self.more.setAccessibleName("More actions for %s" % row.name)
         self.more.setEnabled(not busy)
+        self.more.setVisible(not picking)
         self._show_flags(row, status)
         self.setAccessibleName("%s, %s" % (row.name, status.text))
         self._fit()
+
+    def pick(self, picking, ticked=False):
+        """Start or stop being one of several to choose from."""
+        if picking != self.picking:
+            self.picking = picking
+            self.show_row(self.row, redraw=True)
+        if ticked != self.tick.isChecked():
+            self.tick.blockSignals(True)
+            self.tick.setChecked(ticked)
+            self.tick.blockSignals(False)
 
     def show_progress(self, percent, text):
         self.progress.show_percent(percent)
@@ -303,6 +323,7 @@ class DatasetCard(QFrame):
             return
         words = self._words
         full = (self.width() - MARGINS[0] - MARGINS[2] - GeometryTile.SIDE - TILE_GAP
+                - (0 if self.tick.isHidden() else self.tick.sizeHint().width() + TILE_GAP)
                 - (self.status_icon.width() + GAP if self.status.icon else 0))
         shown = [w for w in (self.main, self.split, self.cancel) if not w.isHidden()]
         beside = full - sum(w.sizeHint().width() for w in shown) - GAP - 1
@@ -345,7 +366,9 @@ class DatasetCard(QFrame):
     # --- actions ---
 
     def run_primary(self):
-        if self.status and self.status.action:
+        if not self.tick.isHidden():
+            self.tick.toggle()
+        elif self.status and self.status.action:
             self.requested.emit(self.ds, self.status.action)
 
     def _add(self, menu, icon, text, action, enabled=True, tip=""):
@@ -408,8 +431,14 @@ class DatasetCard(QFrame):
         else:
             super().keyPressEvent(event)
 
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if (event.button() == Qt.MouseButton.LeftButton and not self.tick.isHidden()
+                and self.rect().contains(event.pos())):
+            self.tick.toggle()
+
     def contextMenuEvent(self, event):
-        if self.status.kind != "busy":
+        if self.status.kind != "busy" and not self.picking:
             menu = self.menu()
             menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             menu.popup(event.globalPos())

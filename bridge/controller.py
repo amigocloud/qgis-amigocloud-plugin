@@ -18,8 +18,8 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QPixmap
 
-from . import layers
-from ._compat import api, errors, links, store, sync
+from . import layers, pictures
+from ._compat import api, errors, links, photos, store, sync
 from .settings import ConnectionSettings
 from .tasks import Job, friendly, log
 from .transport import Network, QgisTransport
@@ -28,6 +28,7 @@ POLL_SECONDS = 30
 # Datasets without history give no cheap sign of a change: look less often.
 SLOW_POLL_SECONDS = 300
 CONNECT_SECONDS = 15        # how long the first answer may take
+TOGETHER = 3                # of several datasets, how many are checked out at the same time
 NO_PROJECT = ""
 _RANK = {"READ": 0, "COLLECT": 1, "EDIT": 2, "ADMIN": 3}
 _TOKEN_LEVEL = {"R": "READ", "C": "COLLECT", "E": "EDIT", "A": "ADMIN"}
@@ -45,6 +46,7 @@ _FAILED = {
 }
 # These can be stopped half-way. The others are over before anyone could.
 _STOPPABLE = ("check_out", "get_updates", "check_in", "push_column")
+_NO_AREA = "The area of the map could not be read. Zoom to the place you need and try again."
 # Problems that say nothing about the dataset, and pass.
 _PASSING = (errors.NetworkError, errors.ServerError, errors.Throttled, errors.CheckoutBusy)
 
@@ -87,10 +89,32 @@ class LocalCopy:
     counts: store.Counts
     local_columns: List[str]
     links: list = field(default_factory=list)
+    galleries: dict = field(default_factory=dict)       # id -> LocalCopy of its photos
 
     @property
     def ready(self):
         return self.meta.get("state") == "ready"
+
+    @property
+    def pending(self):
+        """Changes to the rows and to their photos."""
+        total = replace(self.counts)
+        for gallery in self.galleries.values():
+            for name in vars(total):
+                setattr(total, name, getattr(total, name) + getattr(gallery.counts, name))
+        return total
+
+
+@dataclass
+class Several:
+    """Datasets checked out in one go. All lists hold dataset ids."""
+    waiting: list = field(default_factory=list)     # (id, area or None)
+    running: list = field(default_factory=list)
+    done: list = field(default_factory=list)
+    empty: list = field(default_factory=list)       # done, but no row in the area
+    failed: list = field(default_factory=list)      # the reason is on their cards
+    stopped: list = field(default_factory=list)     # by the user, or not begun
+    problem: str = ""                               # why the rest was not begun
 
 
 @dataclass
@@ -109,9 +133,14 @@ def read_local(path):
         meta = checkout.meta
         if meta.get("state") != "ready":
             return LocalCopy(path, meta, checkout.schema, store.Counts(), [])
-        return LocalCopy(path, meta, checkout.schema, checkout.counts(),
+        copy = LocalCopy(path, meta, checkout.schema, checkout.counts(),
                          [column.name for column in checkout.local_columns()],
                          checkout.links())
+    for number, file in photos.local(path).items():
+        gallery = read_local(file)
+        if gallery.ready:
+            copy.galleries[number] = gallery
+    return copy
 
 
 class Controller(QObject):
@@ -121,6 +150,9 @@ class Controller(QObject):
     progress = pyqtSignal(int, int, str)
     operationFinished = pyqtSignal(int, str, object)
     failed = pyqtSignal(int, str, str)
+    # Several datasets were checked out in one go (Several). The signals above are not
+    # sent for each of them.
+    severalFinished = pyqtSignal(object)
     # Names of layers in a project just opened whose local copy is gone.
     layersMissing = pyqtSignal(list)
 
@@ -130,6 +162,7 @@ class Controller(QObject):
         self._network = Network(self)
         self._settings = ConnectionSettings()
         self._badges = layers.Badges(iface.layerTreeView())
+        self._pictures = pictures.Pictures(self._get_picture, self._open_photo, self)
         self._alive = True
         self._generation = 0        # goes up when the connection changes
         self._jobs = set()          # keeps the Python side of running tasks alive
@@ -180,10 +213,12 @@ class Controller(QObject):
         self._local = {}            # ds -> LocalCopy
         self._details = {}          # ds -> (what it was read for, count, QPixmap)
         self._remote = {}           # ds -> (added, changed, removed, columns changed)
+        self._photos = {}           # ds -> ((added, changed, removed), when compared)
         self._checked = {}          # ds -> (server state last compared, when)
         self._errors = {}
         self._passing = set()       # datasets whose error goes away with the next answer
         self._operations = {}
+        self._several = None        # a Several while one is under way
         self._compared = {}         # ds -> when it was last compared with the server
         self.checked_at = None      # when the server last answered
         self._epoch = {}            # ds -> number of operations started or ended
@@ -228,6 +263,7 @@ class Controller(QObject):
             self._unwatch(layer_id)
         for path in list(self._held):
             self._let_go(path)
+        self._pictures.close()
         self._badges.close()
 
     def _start(self, title, work, done, hidden=False, always=None, on_progress=None,
@@ -504,6 +540,7 @@ class Controller(QObject):
         details = self._details.get(ds, (None, None, None))
         remote = self._remote.get(ds, (0, 0, 0, False))
         operation = self._operations.get(ds)
+        waiting = self._is_waiting(ds)
         reason = self._read_only_reason(info, mine)
         error = self._errors.get(ds, "")
         if mine and self._listed and info is None and not error:
@@ -517,11 +554,12 @@ class Controller(QObject):
             checked_out=mine is not None,
             area_only=bool(mine and mine.meta.get("bbox")),
             can_edit=not reason, read_only_reason=reason,
-            pending=mine.counts if mine else store.Counts(),
-            remote=tuple(remote[:3]) if mine else (0, 0, 0),
+            pending=mine.pending if mine else store.Counts(),
+            remote=tuple(map(sum, zip(remote[:3], self._photos.get(ds, ((0, 0, 0),))[0])))
+            if mine else (0, 0, 0),
             schema_changed=bool(mine and remote[3]),
             local_columns=[n for n in mine.local_columns if n not in kept] if mine else [],
-            busy=operation.text if operation else None,
+            busy=operation.text if operation else "Waiting" if waiting else None,
             progress=operation.progress if operation else 0,
             error=error,
             synced_at=mine.meta.get("synced_at") if mine else None,
@@ -530,7 +568,7 @@ class Controller(QObject):
             checked_at=self._compared.get(ds),
             linked=[self._infos[other].name for other in self._linked(ds)],
             deletes_in=self._deletes_in(ds, mine),
-            can_cancel=bool(operation and operation.kind in _STOPPABLE),
+            can_cancel=waiting or bool(operation and operation.kind in _STOPPABLE),
             stopping=bool(operation and operation.stopping),
             kept_columns=list(kept))
 
@@ -543,7 +581,7 @@ class Controller(QObject):
         for link in mine.links:
             found |= {link.parent, link.child}
         return sorted((other for other in found if other in self._infos
-                       and other not in self._operations
+                       and other not in self._operations and not self._is_waiting(other)
                        and not (other in self._local and self._local[other].ready)),
                       key=lambda other: self._infos[other].name.casefold())
 
@@ -693,8 +731,14 @@ class Controller(QObject):
     def pending(self, ds):
         """A short read of the local file, so it answers at once. Raises AmigoError
         if the file cannot be read: that is not the same as no changes."""
-        return self._name_links(ds, self._read(ds, lambda checkout: checkout.pending()),
+        rows = self._name_links(ds, self._read(ds, lambda checkout: checkout.pending()),
                                 ("before", "after"))
+        if self._local.get(ds) is None or not self._local[ds].galleries:
+            return rows
+        try:
+            return rows + photos.pending(self._local[ds].path)
+        except Exception as exc:
+            raise friendly(exc) from None
 
     def conflicts(self, ds):
         return self._name_links(ds, self._read(ds, lambda checkout: checkout.conflicts()),
@@ -741,6 +785,9 @@ class Controller(QObject):
         copies = {ds: local.path for ds, local in self._local.items()
                   if local.ready and ds not in self._operations}
         checked, now = dict(self._checked), time.monotonic()
+        # Photos have a state of their own, which takes one more question per dataset.
+        photos_due = {ds for ds in copies if asked or ds not in self._photos
+                      or now - self._photos[ds][1] >= SLOW_POLL_SECONDS}
         # Not known yet if there was no connection when the panel opened.
         account_missing, known_projects = not self.permission, self._projects
 
@@ -756,10 +803,18 @@ class Controller(QObject):
             account = _account(client, known_projects) if account_missing else None
             with _access(connection):
                 infos = client.datasets()
-            found, same = {}, []
+            found, same, pictures_found = {}, [], {}
             for info in infos:
                 if info.id not in local:
                     continue
+                if info.id in photos_due and (info.related_table_count
+                                              or local[info.id].galleries):
+                    try:
+                        pictures_found[info.id] = photos.changes(client, copies[info.id])
+                    except (errors.Cancelled, errors.NetworkError):
+                        raise
+                    except Exception as exc:
+                        log(friendly(exc).message)
                 state = (info.master_state, info.schema_hash)
                 before, when = checked.get(info.id, (None, 0.0))
                 if before == state and not asked and (
@@ -776,14 +831,14 @@ class Controller(QObject):
                     raise
                 except Exception as exc:    # one odd dataset must not hide the others
                     log(friendly(exc).message)
-            return local, infos, found, same, account
+            return local, infos, found, same, account, pictures_found
 
         def done(job):
             self._polling = False
             if job.error:
                 self._poll_failed(job.error, asked)
                 return
-            local, infos, found, same, account = job.result
+            local, infos, found, same, account, pictures_found = job.result
             if account:
                 self._take_account(*account)
             self._take_infos(infos)
@@ -800,6 +855,9 @@ class Controller(QObject):
                 if self._epoch.get(ds) == epochs.get(ds):   # else: an operation knows better
                     self._remote[ds] = remote
                     self._checked[ds] = (state, now)
+            for ds, remote in pictures_found.items():
+                if self._epoch.get(ds) == epochs.get(ds):
+                    self._photos[ds] = (remote, now)
             for ds in copies:
                 self._lost(ds)
             if self.connection_state != "ready" or account:
@@ -828,6 +886,11 @@ class Controller(QObject):
 
     def cancel(self, ds):
         """Stop as soon as it is known what happened to a write on its way."""
+        if self._is_waiting(ds):
+            self._several.waiting = [one for one in self._several.waiting if one[0] != ds]
+            self._several.stopped.append(ds)
+            self.datasetChanged.emit(ds)
+            return
         operation = self._operations.get(ds)
         if operation is None or operation.stopping or operation.kind not in _STOPPABLE:
             return
@@ -898,12 +961,16 @@ class Controller(QObject):
         del self._operations[ds]
         self._epoch[ds] += 1
         self._checked.pop(ds, None)     # compare again at the next check
+        self._photos.pop(ds, None)
         self._dirty.discard(ds)
+        before = self._local.get(ds)
         if job.local:
             self._local[ds] = job.local
         elif not os.path.exists(self._path(ds)):
             self._local.pop(ds, None)
         self._follow(ds)
+        if before and before.ready and job.local and self._own_layers(ds):
+            self._show_photos(ds, set(job.local.galleries) - set(before.galleries))
         self._unlock(operation)
         if job.error is None and after:
             try:
@@ -923,7 +990,9 @@ class Controller(QObject):
         elif exc is None and kind in _STOPPABLE:
             self._compared[ds] = datetime.now(timezone.utc)
         self.datasetChanged.emit(ds)
-        if exc is None:
+        if self._several and ds in self._several.running:
+            self._one_of_several(ds, exc, job.result)
+        elif exc is None:
             self.operationFinished.emit(ds, kind, job.result)
         elif isinstance(exc, errors.Cancelled):
             self.operationFinished.emit(ds, kind, None)
@@ -931,21 +1000,23 @@ class Controller(QObject):
             self.failed.emit(ds, _FAILED[kind], exc.message)
 
     def check_out(self, ds, extent_only=False):
-        info, connection = self._infos.get(ds), self._connection
-        if info is None or connection is None:
+        info = self._infos.get(ds)
+        if info is None or self._connection is None:
             self.failed.emit(ds, _FAILED["check_out"], "Connect to AmigoCloud first.")
             return
         local = self._local.get(ds)
         if local and local.ready:
             self.open_layer(ds)
             return
-        bbox = None
-        if extent_only and info.geometry_column:
-            bbox = self._map_area()
-            if bbox is None:
-                self.failed.emit(ds, _FAILED["check_out"], "The area of the map could not be "
-                                 "read. Zoom to the place you need and try again.")
-                return
+        bbox = self._map_area() if extent_only and info.geometry_column else None
+        if extent_only and info.geometry_column and bbox is None:
+            self.failed.emit(ds, _FAILED["check_out"], _NO_AREA)
+            return
+        self._check_out(ds, bbox)
+
+    def _check_out(self, ds, bbox, into_view=True):
+        """``into_view``: move the map to the new layer and make it the active one."""
+        info, connection = self._infos[ds], self._connection
         path, project_name = self._path(ds), self.project_name
 
         def work(job):
@@ -959,18 +1030,88 @@ class Controller(QObject):
             with store.Checkout.open(path) as checkout:
                 checkout.set_meta(style=json.dumps(style), owner_only=int(info.owner_only))
                 sync.note_links(client, checkout)
+            try:
+                photos.update(client, path, job.progress_to, job.cancelled)
+            except errors.AmigoError as exc:
+                log(exc.message)        # the card offers the rest as an update
             return count
 
         def after(job):
             self._remote.pop(ds, None)
-            self._show_layer(ds)
+            self._show_layer(ds, into_view)
 
-        self._operate(ds, "check_out", work, after)
+        return self._operate(ds, "check_out", work, after)
 
     def check_out_linked(self, ds):
         """Check out the datasets linked with this one that are not here yet."""
-        for other in self._linked(ds):
-            self.check_out(other)
+        linked = self._linked(ds)
+        if len(linked) == 1:
+            self.check_out(linked[0])
+        else:
+            self.check_out_several(linked)
+
+    def check_out_several(self, ids, extent_only=False):
+        """Check out some datasets in one go, a few at a time: AmigoCloud limits how much
+        one user may ask for at once. More can be added while the first are under way."""
+        ids = [ds for ds in dict.fromkeys(ids)
+               if ds in self._infos and ds not in self._operations
+               and not self._is_waiting(ds)
+               and not (ds in self._local and self._local[ds].ready)]
+        if self._connection is None or not ids:
+            return
+        area = self._map_area() if extent_only else None    # the same for all of them
+        if extent_only and area is None:
+            self.failed.emit(0, _FAILED["check_out"], _NO_AREA)
+            return
+        if self._several is None:
+            self._several = Several()
+        self._several.waiting += [
+            (ds, area if self._infos[ds].geometry_column else None) for ds in ids]
+        for ds in ids:
+            self._errors.pop(ds, None)
+        self._next_of_several()
+        for ds in ids:
+            self.datasetChanged.emit(ds)
+
+    def _is_waiting(self, ds):
+        return bool(self._several) and any(one[0] == ds for one in self._several.waiting)
+
+    def _next_of_several(self):
+        several = self._several
+        while several.waiting and len(several.running) < TOGETHER:
+            ds, bbox = several.waiting.pop(0)
+            if ds not in self._infos:       # deleted on AmigoCloud meanwhile
+                several.stopped.append(ds)
+                continue
+            several.running.append(ds)
+            # The map goes to the first one and then stays where it is.
+            if not self._check_out(ds, bbox, into_view=len(several.running) == 1
+                                   and not several.done):
+                several.running.remove(ds)
+                several.failed.append(ds)
+        if not several.running and not several.waiting:
+            self._several = None
+            self.severalFinished.emit(several)
+
+    def _one_of_several(self, ds, exc, count):
+        several = self._several
+        several.running.remove(ds)
+        if exc is None:
+            several.done.append(ds)
+            if not count and self._row(ds).area_only:
+                several.empty.append(ds)
+        elif isinstance(exc, errors.Cancelled):
+            several.stopped.append(ds)
+        else:
+            several.failed.append(ds)
+            if isinstance(exc, (errors.NetworkError, errors.AuthError)):
+                # The rest would fail in the same way, one after the other.
+                several.problem = exc.message
+                several.stopped += [one[0] for one in several.waiting]
+                left, several.waiting = several.waiting, []
+                for other, _ in left:
+                    self.datasetChanged.emit(other)
+        self._next_of_several()
 
     def open_layer(self, ds):
         try:
@@ -979,23 +1120,36 @@ class Controller(QObject):
             self.failed.emit(ds, _FAILED["open_layer"], exc.message)
 
     def get_updates(self, ds):
+        path, gone = self._path(ds), []
+
         def work(job, client, checkout):
             result = sync.get_updates(client, checkout, progress=job.progress_to,
                                       cancelled=job.cancelled)
             sync.note_links(client, checkout)
+            checkout.close()        # see _Online in core/sync.py
+            pictures_done = photos.update(client, path, job.progress_to, job.cancelled)
+            for name in ("added", "changed", "removed"):
+                setattr(result, name, getattr(result, name) + getattr(pictures_done, name))
+            gone.extend(photos.gone(client, path))
             return result
 
         def after(job):
             self._remote[ds] = (0, 0, 0, False)
+            self._drop_galleries(ds, gone)
 
         self._online(ds, "get_updates", work, after)
 
     def check_in(self, ds, ids=None):
         ids = None if ids is None else list(ids)
 
+        path = self._path(ds)
+
         def work(job, client, checkout):
-            return sync.check_in(client, checkout, ids, progress=job.progress_to,
-                                 cancelled=job.cancelled)
+            result = sync.check_in(client, checkout, ids, progress=job.progress_to,
+                                   cancelled=job.cancelled)
+            checkout.close()
+            return photos.check_in(client, path, ids, result, job.progress_to, job.cancelled,
+                                   pictures.describe)
 
         def after(job):
             self._remote[ds] = (0, 0, 0, False)
@@ -1030,6 +1184,7 @@ class Controller(QObject):
         def work(job):
             with store.Checkout.open(path) as checkout:
                 checkout.discard(ids)
+            photos.discard(path, ids)
 
         self._operate(ds, "discard", work)
 
@@ -1048,6 +1203,8 @@ class Controller(QObject):
         def work(job):
             for attempt in range(20):       # Windows: QGIS may still be closing the file
                 try:
+                    for file in photos.local(path).values():
+                        photos.remove(file)
                     store.remove_files(path)
                     return
                 except PermissionError:
@@ -1083,6 +1240,10 @@ class Controller(QObject):
 
     def _layers(self, ds):
         return layers.find(*self._key, ds) if self._key else []
+
+    def _own_layers(self, ds):
+        """Those of the dataset itself, without its photos."""
+        return [layer for layer in self._layers(ds) if layers.gallery(layer) is None]
 
     def _row_name(self, ds):
         info, local = self._infos.get(ds), self._local.get(ds)
@@ -1130,8 +1291,10 @@ class Controller(QObject):
             if layer.isEditable():
                 continue
             if not layer.isValid():
-                layers.reopen(layer, local.path)
-            if not layers.follow_columns(layer, local.schema):
+                layers.reopen(layer, layers.file_of(layer))
+            if layers.gallery(layer) is not None:
+                layers.reload_data(layer)
+            elif not layers.follow_columns(layer, local.schema):
                 layers.reload_data(layer)
         layers.relate()
 
@@ -1147,19 +1310,22 @@ class Controller(QObject):
                 if layer.isEditable():
                     continue
                 if not layer.isValid():
-                    layers.reopen(layer, local.path)
-                layers.follow_columns(layer, local.schema)
+                    layers.reopen(layer, layers.file_of(layer))
+                if layers.gallery(layer) is None:
+                    layers.follow_columns(layer, local.schema)
+                else:
+                    layers.show_pictures(layer)
                 layer.setReadOnly(not can_edit)
             self._show_badges(ds)
         layers.relate()
 
-    def _show_layer(self, ds):
+    def _show_layer(self, ds, into_view=True):
         """Bring the dataset's layer into view, adding it if needed."""
         local = self._local.get(ds)
         if local is None or not local.ready:
             raise errors.AmigoError("Check out the dataset first.")
         self._match_layers()
-        layer = next((one for one in self._layers(ds) if one.isValid()), None)
+        layer = next((one for one in self._own_layers(ds) if one.isValid()), None)
         fresh = layer is None
         if fresh:
             row = self._row(ds)
@@ -1175,11 +1341,75 @@ class Controller(QObject):
                 raise errors.AmigoError("QGIS could not open the local copy.")
             layers.relate()
             self._show_badges(ds)
+        self._show_photos(ds, local.galleries)
         node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
         if node is not None:
             node.setItemVisibilityCheckedParentRecursive(True)
+        if not into_view:
+            return
         self._iface.setActiveLayer(layer)
         self._bring_into_view(layer, always=fresh and alone)
+
+    def _show_photos(self, ds, wanted):
+        """Add the layers of these galleries. The form of a row then lists its photos."""
+        local, new = self._local[ds], False
+        here = {layers.gallery(layer) for layer in self._layers(ds) if layer.isValid()}
+        row = self._row(ds)
+        for number in sorted(set(wanted) - here):
+            gallery = local.galleries[number]
+            layer = layers.load(
+                gallery.path, "%s (%s)" % (gallery.meta.get("dataset_name") or "Photos", row.name),
+                self._key[0], self._key[1], ds, self.project_name, gallery.schema, row.can_edit,
+                display_field=photos.FILE, gallery_id=number)
+            if layer is None:
+                raise errors.AmigoError("QGIS could not open the list of photos.")
+            new = True
+        if new:
+            layers.relate()
+            self._show_badges(ds)
+
+    def _drop_galleries(self, ds, files):
+        """These were deleted on AmigoCloud and have nothing that was not checked in."""
+        for file in files:
+            QgsProject.instance().removeMapLayers([
+                layer.id() for layer in self._layers(ds) if layers.file_of(layer) == file])
+            try:
+                photos.remove(file)
+            except OSError:
+                continue        # still open somewhere: next time
+            self._local[ds].galleries = {
+                number: one for number, one in self._local[ds].galleries.items()
+                if one.path != file}
+
+    def _get_picture(self, file, done, full=False):
+        """Get a photo; ends with done(file or "", problem)."""
+        connection = self._connection
+        if connection is None or self.connection_state == "connecting":
+            QTimer.singleShot(0, partial(done, "", "Open the AmigoCloud panel to connect. Then "
+                                                   "the photo can be downloaded."))
+            return
+        if not self._key or os.path.realpath(os.path.dirname(self._path(0))) != os.path.realpath(
+                os.path.dirname(os.path.dirname(os.path.dirname(file)))):
+            QTimer.singleShot(0, partial(done, "", "This photo belongs to another AmigoCloud "
+                                                   "project. Switch to it in the panel."))
+            return
+        self._start(
+            "Loading a photo", lambda job: photos.fetch(self._client(connection, job), file, full),
+            lambda job: done(job.result or "", job.error.message if job.error else ""),
+            hidden=not full)
+
+    def _open_photo(self, file):
+        def done(ready, problem):
+            if ready:
+                pictures.open_file(ready)
+            else:
+                self.failed.emit(0, "Could not open the photo", problem)
+
+        ready = photos.at_hand(file, full=True)
+        if ready:
+            done(ready, "")
+        else:
+            self._get_picture(file, done, full=True)
 
     def _bring_into_view(self, layer, always):
         canvas = self._iface.mapCanvas()
@@ -1203,12 +1433,12 @@ class Controller(QObject):
 
     def zoom_to(self, ds, amigo_id):
         try:
-            if not any(layer.isValid() for layer in self._layers(ds)):
+            if not any(layer.isValid() for layer in self._own_layers(ds)):
                 self._show_layer(ds)
         except errors.AmigoError as exc:
             self.failed.emit(ds, _FAILED["open_layer"], exc.message)
             return
-        layer = next(one for one in self._layers(ds) if one.isValid())
+        layer = next(one for one in self._own_layers(ds) if one.isValid())
         request = QgsFeatureRequest().setFilterExpression(
             "\"amigo_id\" = '%s'" % str(amigo_id).replace("'", "''"))
         ids = [feature.id() for feature in layer.getFeatures(request) if feature.hasGeometry()]
@@ -1241,7 +1471,7 @@ class Controller(QObject):
         slot = partial(self._on_edited, layers.identity(layer)[2])
         layer.afterCommitChanges.connect(slot)
         layer.dataChanged.connect(slot)     # scripts that write past the edit session
-        hold = partial(self._hold, layers.checkout_path(*layers.identity(layer)))
+        hold = partial(self._hold, layers.file_of(layer))
         for signal in (layer.beforeEditingStarted, layer.beforeCommitChanges,
                        layer.beforeRollBack):
             signal.connect(hold)
@@ -1279,9 +1509,11 @@ class Controller(QObject):
 
     def _show_badges(self, ds):
         local = self._local.get(ds)
-        count = local.counts.total + local.counts.conflicts if local and local.ready else 0
         for layer in self._layers(ds):
-            self._badges.show(layer, count)
+            number = layers.gallery(layer)
+            shown = local if number is None else local and local.galleries.get(number)
+            self._badges.show(layer, shown.counts.total + shown.counts.conflicts
+                              if shown and shown.ready else 0)
 
     def _on_layers_added(self, added):
         for layer in added:
@@ -1303,7 +1535,7 @@ class Controller(QObject):
         for layer in QgsProject.instance().mapLayers().values():
             if not layers.is_checkout(layer):
                 continue
-            path = layers.checkout_path(*layers.identity(layer))
+            path = layers.file_of(layer)
             if os.path.exists(path):
                 if not layer.isValid():
                     layers.reopen(layer, path)

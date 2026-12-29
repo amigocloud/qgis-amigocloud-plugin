@@ -120,6 +120,30 @@ class Dataset:
         return hashlib.md5(json.dumps(self.columns, sort_keys=True).encode()).hexdigest()
 
 
+@dataclass
+class Gallery:
+    id: int
+    dataset_id: int
+    name: str
+    columns: list
+    files: dict = field(default_factory=dict)        # amigo_id -> (file name, bytes)
+    uploads: dict = field(default_factory=dict)      # upload id -> bytearray
+    received: list = field(default_factory=list)     # file names, one per file stored
+    places: set = field(default_factory=set)         # (amigo_id, file name), never reused
+    storage: dict = field(default_factory=dict)      # amigo_id -> bytes, once moved there
+
+    @property
+    def table(self):
+        return "gallery_%d" % self.id
+
+
+GALLERY_COLUMNS = (
+    ("amigo_id", "string", 32), ("source_amigo_id", "string", 32), ("filename", "string", 256),
+    ("s3_filename", "string", 300), ("file_size", "bigint", None), ("mime_type", "string", 129),
+    ("datetime", "datetime", None), ("location", "geometry", None),
+    ("amigocloud_url", "string", 700))
+
+
 def quote(name):
     return '"%s"' % name.replace('"', '""')
 
@@ -181,6 +205,7 @@ class TestServer:
         self.logins_allowed = True
         self.login_seconds = 2678400
         self._datasets = {}
+        self._galleries = {}
         self._next_id = random.randint(1000, 9000)
         self._faults = []
         self._jobs = []
@@ -325,6 +350,77 @@ class TestServer:
         with self.lock:
             ds = self._datasets.pop(ds_id)
         self._run("DROP TABLE %s CASCADE" % ds.table)
+
+    # -- photo galleries ------------------------------------------------------
+    def create_gallery(self, ds_id, name="Photos", without=()):
+        """``without``: columns that older galleries do not have."""
+        with self.lock:
+            self._next_id += 1
+            gallery = Gallery(self._next_id, ds_id, name, [
+                {"name": n, "type": t, "max_length": size, **(
+                    {"geometry_type": "POINT"} if t == "geometry" else {})}
+                for n, t, size in GALLERY_COLUMNS if n not in without])
+        self._run("CREATE TABLE %s (%s)" % (gallery.table, ", ".join(
+            "%s %s%s" % (c["name"], "geometry(POINT,4326)" if c["type"] == "geometry"
+                         else PG_TYPES[c["type"]],
+                         " PRIMARY KEY" if c["name"] == "amigo_id" else "")
+            for c in gallery.columns)))
+        self._galleries[gallery.id] = gallery
+        return gallery.id
+
+    def gallery(self, gallery_id):
+        return self._galleries.get(gallery_id)
+
+    def delete_gallery(self, gallery_id):
+        self._run("DROP TABLE %s" % self._galleries.pop(gallery_id).table)
+
+    def add_photo(self, gallery_id, row, data=b"photo", name="photo.jpg", amigo_id=None, **facts):
+        """Like the API: any row id is taken, and an id that exists is updated, with
+        the file stored once more. Returns (amigo_id, file name)."""
+        gallery, amigo_id = self._galleries[gallery_id], amigo_id or uuid.uuid4().hex
+        name = re.sub(r"[^\w \-_.,()\[\]{}'^@]", "_", name)
+        while (amigo_id, name) in gallery.places:
+            stem, dot, end = name.rpartition(".")
+            name = "%s_%s%s%s" % (stem, secrets.token_hex(3), dot, end)
+        gallery.received.append(name)
+        gallery.places.add((amigo_id, name))
+        gallery.files[amigo_id] = (name, bytes(data))
+        values = {"amigo_id": amigo_id, "source_amigo_id": row, "filename": name,
+                  "file_size": len(data), "mime_type": "image/jpeg", **facts}
+        names = [c["name"] for c in gallery.columns if c["name"] in values]
+        self._run("DELETE FROM %s WHERE amigo_id = %%s; INSERT INTO %s (%s) VALUES (%s)" % (
+            gallery.table, gallery.table, ",".join(names), ",".join(["%s"] * len(names))),
+            [amigo_id] + [values[n] for n in names])
+        return amigo_id, name
+
+    def delete_photo(self, gallery_id, amigo_id):
+        gallery = self._galleries[gallery_id]
+        self._run("DELETE FROM %s WHERE amigo_id = %%s" % gallery.table, [amigo_id])
+        gallery.storage.pop(amigo_id, None)
+        return gallery.files.pop(amigo_id, None) is not None
+
+    def photos(self, gallery_id):
+        """{amigo_id: row} as they are in the database."""
+        return {r["amigo_id"]: r for r in self.sql(
+            "SELECT *%s FROM %s" % (", ST_AsText(location) AS place", "gallery_%d" % gallery_id))}
+
+    def move_to_storage(self, gallery_id):
+        """What the server does some minutes after an upload: rows change, facts do not."""
+        gallery = self._galleries[gallery_id]
+        self._run("UPDATE %s SET s3_filename = filename" % gallery.table)
+        for amigo_id, (_, data) in gallery.files.items():
+            gallery.storage.setdefault(amigo_id, data)      # it is not moved a second time
+
+    def related_tables(self, ds, base):
+        out = []
+        for gallery in self._galleries.values():
+            if gallery.dataset_id == ds.id:
+                rows = self._run("SELECT md5(string_agg(t.amigo_id || coalesce(t.filename, ''), "
+                                 "',' ORDER BY amigo_id)) FROM %s t" % gallery.table)[0]
+                out.append({"id": gallery.id, "name": gallery.name, "type": "gallery",
+                            "table_name": gallery.table, "master_state": rows[0][0] or "0" * 32,
+                            "url": "%s/related_tables/%d" % (base, gallery.id)})
+        return out
 
     def set_info(self, ds_id, **info):
         """Change fields of the dataset list, e.g. read_only=True."""
@@ -554,7 +650,8 @@ class TestServer:
             "read_only": False, "record_owner_updates_only": False, "visible": True,
             "boundingbox": box, "preview_image": url + "/preview.png",
             "last_updated": ds.updated, "table_name": ds.table, "display_field": text,
-            "related_table_count": 0, "online_only": False,
+            "related_table_count": sum(
+                g.dataset_id == ds.id for g in list(self._galleries.values())), "online_only": False,
         }
         info.update(ds.info)
         return info

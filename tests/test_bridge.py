@@ -41,8 +41,10 @@ try:
         QgsAttributeEditorContext, QgsAttributeForm, QgsGui, QgsLayerTreeView, QgsMapCanvas,
         QgsMessageBar, QgsRelationEditorWidget, QgsRelationReferenceWidget)
     from qgis.PyQt.QtCore import QDate, QDateTime, QEvent, QSettings, QTime, QVariant
+    from qgis.PyQt.QtGui import QColor, QImage
     from qgis.PyQt.QtWidgets import (
-        QApplication, QComboBox, QDateTimeEdit, QMainWindow, QToolBar)
+        QApplication, QComboBox, QDateTimeEdit, QFileDialog, QLabel, QLineEdit, QMainWindow,
+        QPushButton, QToolBar, QToolButton, QWidget)
 except ImportError:
     raise unittest.SkipTest("QGIS is not installed")
 
@@ -1150,6 +1152,293 @@ class ControllerTest(QgisCase):
 
     # -- connection
 
+    # -- photos
+
+    def with_photos(self, *names, **more):
+        """Trees checked out, with these photos of the first tree on the server."""
+        self.gallery = self.server.create_gallery(self.ds, "Fotos ñ")
+        self.addCleanup(lambda: self.server.gallery(self.gallery)
+                        and self.server.delete_gallery(self.gallery))
+        self.photos = [self.server.add_photo(self.gallery, ids(1)[0], b"big " * 9, name)[0]
+                       for name in names]
+        controller, trees = self.checked_out(**more)
+        return controller, trees, self.photo_layer()
+
+    def photo_layer(self):
+        from bridge import layers
+        found = [one for one in layers.find(self.host, self.server.project_id, self.ds)
+                 if layers.gallery(one) is not None]
+        self.assertLessEqual(len(found), 1)
+        return found[0] if found else None
+
+    def loads(self):
+        """What was asked for, for each picture that was downloaded."""
+        return [r.params for r in self.server.requests
+                if "/related_tables/%d/files/" % self.gallery in r.path]
+
+    @staticmethod
+    def shown(form):
+        """Sizes of the pictures a form shows."""
+        return [label.pixmap().width() for label in form.findChildren(QLabel)
+                if label.isVisible() and label.pixmap() and label.pixmap().width() > 40]
+
+    @staticmethod
+    def picker(form):
+        return next(w for w in form.findChildren(QWidget)
+                    if w.metaObject().className() == "QgsExternalStorageFileWidget")
+
+    def picture(self, name="mi foto á.jpg"):
+        file = str(HOME / name)
+        image = QImage(80, 60, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        self.assertTrue(image.save(file))
+        return file
+
+    def pick(self, form, file):
+        """Choose a file with the button of the widget."""
+        from qgis.PyQt.QtCore import QTimer
+
+        def choose(tries=100):
+            dialog = next((w for w in APP.topLevelWidgets()
+                           if isinstance(w, QFileDialog) and w.isVisible()), None)
+            if dialog is None:
+                return tries and QTimer.singleShot(50, lambda: choose(tries - 1))
+            dialog.findChild(QLineEdit, "fileNameEdit").setText(file)
+            return next(b for b in dialog.findChildren(QPushButton)
+                        if b.text().replace("&", "") in ("Open", "Choose")).click()
+
+        QTimer.singleShot(50, choose)
+        [b for b in self.picker(form).findChildren(QToolButton) if b.isVisible()][-1].click()
+
+    def test_photos_in_the_form_of_their_row(self):
+        controller, trees, layer = self.with_photos("azul.jpg", "azul.jpg")
+        self.assertEqual((layer.name(), layer.featureCount()), ("Fotos ñ (Trees)", 2))
+        self.assertIs(self.iface.active, trees)
+        relation, = self.relations()
+        self.assertTrue(relation.isValid())
+        self.assertEqual((relation.referencedLayer(), relation.referencingLayer()),
+                         (trees, layer))
+        first = next(trees.getFeatures("amigo_id = '%s'" % ids(1)[0]))
+        self.assertEqual(len(list(relation.getRelatedFeatures(first))), 2)
+
+        form = self.form(trees, first)
+        wait(lambda: self.shown(form), 10, "the picture in the form of the tree")
+        self.assertEqual(self.loads(), [{"medium": ""}])
+        for photo in layer.getFeatures():       # both have the same name
+            opened = self.form(layer, photo)
+            wait(lambda: self.shown(opened), 10, "the picture")
+        self.assertEqual(len(self.loads()), 2)
+        again = self.form(layer, photo)
+        wait(lambda: self.shown(again), 10, "the picture that is here already")
+        self.assertEqual(len(self.loads()), 2)
+        self.assertEqual(self.failures(), [])
+
+    def test_photo_that_cannot_be_shown(self):
+        controller, trees, layer = self.with_photos("a.jpg", "b.jpg")
+        first, second = layer.getFeatures()
+        from bridge import layers
+        answers = []
+        controller._get_picture(os.path.join(str(HOME), "x", "y", "z", "a.jpg"),
+                                lambda *news: answers.append(news))
+        wait(lambda: answers, 5, "an answer")
+        self.assertIn("another AmigoCloud project", answers.pop()[1])
+        self.server.fail_next("500_before", 3, "/files/")
+        controller._get_picture(layers.photo_file(layer, first),
+                                lambda *news: answers.append(news))
+        wait(lambda: answers, 20, "an answer")
+        self.assertEqual(answers.pop()[0], "")
+        # Closed while the picture is on its way, then the connection goes too.
+        self.server.fail_next("timeout", 1, "/files/")
+        form = self.form(layer, first)
+        pump(0.1)
+        form.hide()
+        pump(0.1)
+        controller.disconnect_account()
+        self.idle(controller)
+        form = self.form(layer, second)
+        pump(0.3)
+        self.assertEqual(self.shown(form), [])
+
+    def test_add_and_delete_photos(self):
+        controller, trees, layer = self.with_photos("old.jpg")
+        self.assertTrue(layer.startEditing())
+        old = next(layer.getFeatures())
+        photo = QgsVectorLayerUtils.createFeature(
+            layer, QgsGeometry(), {layer.fields().indexOf("source_amigo_id"): ids(2)[1]})
+        self.assertRegex(photo["amigo_id"], "^[0-9a-f]{32}$")
+        form = QgsAttributeForm(layer, photo, QgsAttributeEditorContext())
+        self.addCleanup(form.deleteLater)
+        form.setMode(QgsAttributeEditorContext.Mode.AddFeatureMode)
+        form.show()
+        pump(0.2)
+        file = self.picture()
+        self.pick(form, file)
+        wait(lambda: self.shown(form), 5, "the new picture")
+        os.remove(file)         # the original can go
+        self.assertTrue(form.save())
+        self.assertTrue(controller.needs_save(self.ds))
+        self.assertTrue(layer.deleteFeature(old.id()))
+        self.assertEqual(controller.save_edits(self.ds), (True, ""))
+        self.idle(controller)
+
+        counts = self.row(controller).pending
+        self.assertEqual((counts.added, counts.deleted), (1, 1))
+        self.assertEqual(sorted((c.op, c.label, c.row) for c in controller.pending(self.ds)), [
+            ("D", "old.jpg (Tree 0)", ids(1)[0]), ("I", "mi foto á.jpg (Tree 1)", ids(2)[1])])
+        controller.check_in(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        result, = self.finished("check_in")
+        self.assertEqual((result.added, result.deleted, result.rejected), (1, 1, []))
+        there = self.server.photos(self.gallery)
+        self.assertEqual([(i, r["source_amigo_id"], r["filename"]) for i, r in there.items()],
+                         [(photo["amigo_id"], ids(2)[1], "mi foto á.jpg")])
+        self.assertEqual(self.row(controller).pending.total, 0)
+        self.assertEqual([f["mime_type"] for f in layer.getFeatures()], ["image/jpeg"])
+
+    def test_photos_of_others(self):
+        controller, trees, layer = self.with_photos()
+        self.assertEqual(self.row(controller).remote, (0, 0, 0))
+        self.server.add_photo(self.gallery, ids(1)[0])
+        controller.refresh()
+        self.idle(controller)
+        self.assertEqual(self.row(controller).remote, (1, 0, 0))
+        controller.get_updates(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.finished("get_updates")[0].added, 1)
+        self.assertEqual((self.row(controller).remote, layer.featureCount()), ((0, 0, 0), 1))
+
+        # The user takes the layer away: it comes back only when asked for.
+        QgsProject.instance().removeMapLayer(layer.id())
+        controller.get_updates(self.ds)
+        self.idle(controller)
+        self.assertIsNone(self.photo_layer())
+        controller.open_layer(self.ds)
+        self.assertIsNotNone(self.photo_layer())
+
+        self.server.delete_gallery(self.gallery)
+        controller.get_updates(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertIsNone(self.photo_layer())
+        self.assertEqual(list(Path(self.path).parent.glob("d%d_*" % self.ds)), [])
+
+    def test_gallery_made_after_the_check_out(self):
+        controller, trees = self.checked_out()
+        self.gallery = self.server.create_gallery(self.ds)
+        self.server.add_photo(self.gallery, ids(1)[0])
+        controller.refresh()
+        self.idle(controller)
+        self.assertEqual(self.row(controller).remote, (1, 0, 0))
+        controller.get_updates(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.photo_layer().featureCount(), 1)
+        controller.remove_checkout(self.ds)
+        self.idle(controller)
+        self.assertEqual(self.failures(), [])
+        self.assertEqual(QgsProject.instance().mapLayers(), {})
+        self.assertEqual(list(Path(self.path).parent.glob("d%d*" % self.ds)), [])
+        self.server.delete_gallery(self.gallery)
+
+    def test_check_out_without_the_list_of_photos(self):
+        self.gallery = self.server.create_gallery(self.ds)
+        self.addCleanup(self.server.delete_gallery, self.gallery)
+        self.server.add_photo(self.gallery, ids(1)[0])
+        self.server.fail_next("500_before", 3, "related_tables")
+        controller, trees = self.checked_out()
+        self.assertIsNone(self.photo_layer())
+        self.server.clear_faults()
+        controller.refresh()
+        self.idle(controller)
+        self.assertEqual(self.row(controller).remote, (1, 0, 0))
+
+    def test_photos_with_rights_to_read_only(self):
+        controller, trees, layer = self.with_photos(
+            "a.jpg", token=self.server.token_for("READ"))
+        self.assertTrue(layer.readOnly())
+        self.assertFalse(layer.startEditing())
+        form = self.form(layer, next(layer.getFeatures()))
+        wait(lambda: self.shown(form), 10, "the picture")
+
+    def test_photo_in_full_size(self):
+        from bridge import layers, pictures
+        controller, trees, layer = self.with_photos("a.jpg")
+        opened = []
+        action, = [a for a in QgsGui.mapLayerActionRegistry().mapLayerActions(layer)
+                   if isinstance(a, pictures.OpenPhoto)]
+        self.assertEqual([a for a in QgsGui.mapLayerActionRegistry().mapLayerActions(trees)
+                          if isinstance(a, pictures.OpenPhoto)], [])
+        with mock.patch.object(pictures, "open_file", opened.append):
+            for _ in range(2):
+                action.triggeredForFeature.emit(layer, next(layer.getFeatures()))
+                wait(lambda: opened, 10, "the photo")
+                self.assertEqual(Path(opened.pop()).read_bytes(), b"big " * 9)
+        self.assertEqual(len(self.loads()), 1)
+        with mock.patch.object(pictures.QDesktopServices, "openUrl") as go:
+            for name, there in (("a.jpg", "/x/a.jpg"), ("a.pdf", "/x/a.pdf"), ("a.exe", "/x"),
+                                ("a.jpg.desktop", "/x"), ("a.svg", "/x"), ("a", "/x")):
+                pictures.open_file("/x/" + name)
+                self.assertEqual(go.call_args[0][0].toLocalFile(), there)
+
+    def test_photos_in_a_project_file(self):
+        controller, trees, layer = self.with_photos("a.jpg")
+        project, saved = QgsProject.instance(), str(HOME / "photos.qgs")
+        self.assertTrue(project.write(saved))
+        for _ in range(2):
+            project.clear()
+            self.assertTrue(project.read(saved))
+            self.idle(controller)
+            self.assertEqual(len(self.relations()), 1)
+            layer = self.photo_layer()
+            self.assertEqual(self.widget(layer, "filename"), "ExternalResource")
+            self.assertFalse(project.isDirty())
+        form = self.form(layer, next(layer.getFeatures()))
+        wait(lambda: self.shown(form), 10, "the picture")
+
+    def test_replace_a_photo_in_the_form(self):
+        controller, trees, layer = self.with_photos("a.jpg")
+        layer.startEditing()
+        form = self.form(layer, next(layer.getFeatures()))
+        wait(lambda: self.shown(form), 10, "the picture")
+        self.pick(form, self.picture("a.jpg"))
+        wait(lambda: self.picker(form).filePath() == "a_2.jpg", 5, "the new picture")
+        self.assertTrue(form.save())
+        self.assertTrue(layer.commitChanges(), layer.commitErrors())
+        self.idle(controller)
+        self.assertEqual([c.label for c in controller.pending(self.ds)], ["a_2.jpg (Tree 0)"])
+        controller.check_in(self.ds)
+        self.idle(controller)
+        self.assertEqual((self.failures(), self.finished("check_in")[0].edited), ([], 1))
+        (name, data), = self.server.gallery(self.gallery).files.values()
+        self.assertEqual((name, data[:2]), ("a_2.jpg", b"\xff\xd8"))
+
+    def test_photo_moved_to_another_row(self):
+        controller, trees, layer = self.with_photos("a.jpg")
+        self.edit(layer, self.photos[0], source_amigo_id=ids(2)[1])
+        self.idle(controller)
+        change, = controller.pending(self.ds)
+        self.assertEqual((change.can_be_saved, change.fields[0].names[ids(2)[1]]),
+                         (False, "Tree 1"))
+        controller.discard(self.ds, [change.amigo_id])
+        self.idle(controller)
+        self.assertEqual([f["source_amigo_id"] for f in layer.getFeatures()], [ids(1)[0]])
+
+    def test_when_and_where_a_picture_was_taken(self):
+        from qgis.core import QgsExifTools, QgsPointXY
+        from bridge import pictures
+        self.controller(connect=False)
+        file = self.picture("taken.jpg")
+        self.assertEqual(pictures.describe(file), {})
+        self.assertEqual(pictures.describe(__file__), {})
+        details = QgsExifTools.GeoTagDetails()
+        self.assertTrue(QgsExifTools.geoTagImage(file, QgsPointXY(-117.25, 32.75), details))
+        self.assertTrue(QgsExifTools.tagImage(file, "Exif.Photo.DateTimeOriginal",
+                                              QDateTime(2026, 12, 2, 3, 4, 5)))
+        facts = pictures.describe(file)
+        self.assertRegex(facts["location"],
+                         r"^SRID=4326;POINT\(-117\.25\d+ 32\.7(5|49)\d+\)$")
+        self.assertRegex(facts["datetime"], r"^2026-12-0[123]T\d\d:\d\d:05$")
+
     def test_connects_and_lists(self):
         controller = self.controller()
         self.assertEqual((controller.project_name, controller.identity_label,
@@ -1565,6 +1854,79 @@ class ControllerTest(QgisCase):
                   if shown.xMinimum() <= n * 111319.49 <= shown.xMaximum()}
         self.assertTrue(0 < len(inside) < 5)
         self.assertEqual({f["name"] for f in self.iface.active.getFeatures()}, inside)
+
+    def several(self, count):
+        more = [self.server.create_dataset("Survey %d" % n, [{"name": "name", "type": "string"}],
+                                           [{"amigo_id": ids(1)[0], "name": "One"}])
+                for n in range(count)]
+        for ds in more:
+            self.addCleanup(self.server.delete_dataset, ds)
+        return more
+
+    def test_several_at_once(self):
+        more = self.several(6)
+        controller = self.controller()
+        results, together = [], []
+        controller.severalFinished.connect(results.append)
+        controller.datasetChanged.connect(lambda ds: together.append(len(controller._operations)))
+        controller.check_out_several([self.ds] + more + [self.ds, 987654])
+        self.assertEqual(self.row(controller, more[-1]).busy, "Waiting")
+        controller.cancel(more[-1])
+        self.assertIsNone(self.row(controller, more[-1]).busy)
+        controller.check_out_several(more[-2:])     # one is waiting already, one comes again
+        wait(lambda: results, what="all of them")
+        self.idle(controller)
+        result, = results
+        self.assertEqual((sorted(result.done), result.stopped, result.failed),
+                         (sorted([self.ds] + more), [more[-1]], []))
+        self.assertEqual(max(together), 3)
+        self.assertEqual(len(QgsProject.instance().mapLayers()), 7)
+        self.assertEqual(self.iface.active.name(), "Trees", "the first one")
+        self.assertEqual([e for e in self.events if e[0] in ("operationFinished", "failed")], [])
+        self.assertIsNone(controller._several)
+
+    def test_several_with_trouble(self):
+        from core import errors, sync
+        more = self.several(5)
+        controller = self.controller()
+        results = []
+        controller.severalFinished.connect(results.append)
+        real = sync.check_out
+
+        def check_out(client, info, path, **options):
+            if info.id == more[1]:
+                raise errors.ServerError("Odd dataset")
+            if info.id == more[3]:
+                time.sleep(0.5)
+                raise errors.NetworkError()
+            if info.id == more[2]:
+                time.sleep(1)
+            return real(client, info, path, **options)
+        with mock.patch("bridge.controller.TOGETHER", 2), \
+                mock.patch.object(sync, "check_out", check_out):
+            controller.check_out_several(more)
+            wait(lambda: results, what="all of them")
+        self.idle(controller)
+        result, = results
+        self.assertEqual((sorted(result.done), result.failed), ([more[0], more[2]],
+                                                                [more[1], more[3]]))
+        self.assertEqual(result.stopped, [more[4]])
+        self.assertIn("Could not reach", result.problem)
+        self.assertEqual(self.row(controller, more[1]).error, "Odd dataset")
+        self.assertEqual(self.failures(), [])
+
+    def test_several_in_the_area_of_the_map(self):
+        table, = self.several(1)
+        controller = self.controller()
+        results = []
+        controller.severalFinished.connect(results.append)
+        self.iface.canvas.setExtent(QgsRectangle(50, 50, 51, 51))
+        controller.check_out_several([self.ds, table], extent_only=True)
+        wait(lambda: results)
+        self.idle(controller)
+        self.assertEqual((sorted(results[0].done), results[0].empty),
+                         (sorted([self.ds, table]), [self.ds]))
+        self.assertFalse(self.row(controller, table).area_only)
 
     # -- trouble
 
@@ -2080,7 +2442,7 @@ class PackageTest(unittest.TestCase):
         general = dict(metadata["general"])
         self.assertEqual((general["version"], general["qgisminimumversion"],
                           general["qgismaximumversion"], general["experimental"]),
-                         ("2.1.0", "3.40", "4.99", "True"))
+                         ("2.2.0", "3.40", "4.99", "True"))
         for key in ("name", "description", "about", "author", "email", "repository", "tracker"):
             self.assertTrue(general[key])
         self.assertTrue((self.plugins / "qgis-amigocloud-plugin" / general["icon"]).exists())

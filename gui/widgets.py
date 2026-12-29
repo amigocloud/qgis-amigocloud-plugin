@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from qgis.PyQt.QtCore import QEvent, QSize, Qt
 from qgis.PyQt.QtGui import QPainter
 from qgis.PyQt.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
     QScrollArea, QSizePolicy, QToolButton, QVBoxLayout)
 
 from . import theme
@@ -226,6 +226,37 @@ def button(text, kind="plain", tooltip="", on_click=None, parent=None):
     if on_click:
         result.clicked.connect(lambda *_: on_click())
     return result
+
+
+def split_button(tooltip, on_click):
+    """The small arrow at the right of a button that can do its work in other ways too."""
+    result = QToolButton()
+    result.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+    result.setProperty("kind", "split")
+    result.setProperty("glyph", "chevron")
+    result.setIconSize(theme.ICON_SIZE)
+    result.setToolTip(tooltip)
+    result.setAccessibleName(tooltip)
+    result.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    result.clicked.connect(lambda *_: on_click())
+    return result
+
+
+def tick_box(text="", on_click=None):
+    result = QCheckBox(text)
+    result.setProperty("kind", "tick")
+    if on_click:
+        result.clicked.connect(lambda *_: on_click())
+    return result
+
+
+def names_words(names, most=3):
+    """'A, B and C', or 'A, B, C and 7 more'."""
+    names = list(names)
+    shown, more = names[:most], len(names) - most
+    if more > 0:
+        return "%s and %d more" % (", ".join(shown), more)
+    return " and ".join(filter(None, (", ".join(shown[:-1]), shown[-1] if shown else "")))
 
 
 def icon_button(name, tooltip, on_click=None, parent=None):

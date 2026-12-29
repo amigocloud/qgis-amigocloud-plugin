@@ -80,6 +80,7 @@ class FakeController(QObject):
     progress = pyqtSignal(int, int, str)
     operationFinished = pyqtSignal(int, str, object)
     failed = pyqtSignal(int, str, str)
+    severalFinished = pyqtSignal(object)
 
     def __init__(self, rows=(), state="ready", project="Riverside field survey",
                  permission="ADMIN"):
@@ -104,7 +105,8 @@ class FakeController(QObject):
 
     def __getattr__(self, name):
         """Actions only record that they were asked for."""
-        if name in ("connect_to", "log_in", "disconnect_account", "select_project", "refresh", "check_out",
+        if name in ("connect_to", "log_in", "disconnect_account", "select_project", "refresh",
+                    "check_out", "check_out_several",
                     "open_layer", "get_updates", "check_in", "resolve", "discard",
                     "remove_checkout", "push_column", "keep_column_local", "zoom_to", "cancel", "check_out_linked",
                     "cancel_connect", "forget_old_token"):
@@ -625,6 +627,83 @@ class DockTest(GuiCase):
         self.assertIn("linked with Photos and Visits.", notice.text.text())
         self.assertIn("Check out 2 linked datasets",
                       [a.text() for a in dock.list_page.cards[1].menu().actions()])
+
+    def test_choose_several(self):
+        page = self.dock().list_page
+        cards, bar = page.cards, page.pick_bar
+        self.assertFalse(bar.isVisible())
+        page.pick_button.click()
+        settle()
+        self.assertTrue(bar.isVisible())
+        self.assertFalse(page.pick_button.isVisible() or page.mine.isVisible())
+        # Trees (15) is already on its way.
+        self.assertEqual({ds for ds, card in cards.items() if card.tick.isVisible()},
+                         {10, 11, 12, 13, 14, 16})
+        self.assertFalse(cards[11].main.isVisible() or cards[11].split.isVisible()
+                         or cards[11].more.isVisible())
+        self.assertEqual((bar.count.text(), bar.start.isEnabled()), ("0 selected", False))
+
+        cards[13].tick.click()
+        self.assertFalse(bar.menu().actions()[1].isEnabled(), "a table has no area")
+        self.press(cards[11], Qt.Key.Key_Space)
+        self.assertEqual((bar.count.text(), bar.start.text(), bar.all.checkState()),
+                         ("2 selected", "Check out 2", Qt.CheckState.PartiallyChecked))
+        page.search.setText("con")              # Contour lines and Contractors
+        bar.all.click()
+        self.assertEqual(page.picked, {11, 12, 13})
+        self.assertEqual(bar.all.checkState(), Qt.CheckState.Checked)
+        bar.all.click()
+        self.assertEqual(page.picked, {11}, "only what the search shows")
+        page.search.clear()
+        bar.all.click()
+        self.controller.change(16, busy="Starting")     # in another way, meanwhile
+        self.assertEqual(page.picked, {10, 11, 12, 13, 14})
+        bar.start.click()
+        self.assertEqual(self.controller.calls,
+                         [("check_out_several", [10, 11, 12, 13, 14], False)])
+        self.assertFalse(bar.isVisible() or cards[11].tick.isVisible())
+        self.assertTrue(cards[11].main.isVisible() and page.mine.isVisible())
+
+        page.start_picking()
+        self.assertEqual(page.picked, set(), "starts empty again")
+        cards[10].tick.click()
+        bar.menu().actions()[1].trigger()
+        self.assertEqual(self.controller.calls[-1], ("check_out_several", [10], True))
+        page.start_picking()
+        bar.cancel.click()
+        self.assertIsNone(page.picked)
+
+    def test_choosing_several_fits_and_ends(self):
+        dock = self.dock()
+        page = dock.list_page
+        page.start_picking()
+        settle()
+        self.assertEqual(dock.width(), 300)
+        for card in page._can_pick():
+            self.assertGreaterEqual(card.text.height(), card.text.needed(card.text.width()))
+        self.controller.rows = [row for row in self.controller.rows if row.checked_out]
+        self.controller.datasetsChanged.emit()
+        self.assertFalse(page.pick_bar.isVisible())
+        self.assertFalse(page.pick_button.isVisible(), "nothing to choose from")
+
+    def test_several_have_one_message(self):
+        notice = self.dock().list_page.notice
+        R = lambda **lists: mock.Mock(**dict(dict(done=[], empty=[], failed=[], stopped=[],
+                                                  problem=""), **lists))
+        self.controller.severalFinished.emit(R(stopped=[10, 11]))
+        self.assertFalse(notice.isVisible(), "the user stopped them all")
+        self.controller.severalFinished.emit(R(done=[1, 2, 3, 4, 5]))
+        self.assertEqual(notice.title.text(), "5 datasets checked out")
+        self.controller.severalFinished.emit(R(
+            done=[1], empty=[1], failed=[11, 12], stopped=[10, 13, 14, 16], problem="No network"))
+        self.assertEqual(notice.title.text(), "1 dataset checked out")
+        self.assertIn("Nothing in this area of the map: Hydrants.", notice.text.text())
+        self.assertIn("Not checked out: Bus stops and Contour lines. The reason is shown on each "
+                      "one.", notice.text.text())
+        self.assertRegex(notice.text.text(), "Not started: Aerial survey plots, Contractors, "
+                                             "Property.* and 1 more")
+        self.controller.severalFinished.emit(R(failed=[11]))
+        self.assertEqual(notice.title.text(), "No dataset was checked out")
 
     def test_words_for_people_who_cannot_edit(self):
         controller = FakeController(every_state(), permission="COLLECT")
@@ -1379,7 +1458,7 @@ class RulesTest(GuiCase):
             self.assertNotRegex(code, r"PyQt[56]|exec_\(", path.name)
             self.assertNotRegex(
                 code, r"\bQt\.(?!AlignmentFlag|AspectRatioMode|CheckState|DockWidgetArea|"
-                r"FocusPolicy|FocusReason|GlobalColor|ItemDataRole|ItemFlag|Key\b|ScrollBarPolicy|"
+                r"FocusPolicy|FocusReason|GlobalColor|ItemDataRole|ItemFlag|Key\b|MouseButton|ScrollBarPolicy|"
                 r"TextElideMode|TextFlag|TextFormat|TextInteractionFlag|TransformationMode|"
                 r"WidgetAttribute)",
                 path.name)
@@ -1398,7 +1477,8 @@ class RulesTest(GuiCase):
         self.assertEqual({f.name for f in fields(controller.DatasetRow)},
                          {f.name for f in fields(DatasetRow)})
         for name in ("connectionChanged", "datasetsChanged", "datasetChanged", "progress",
-                     "operationFinished", "failed", "connect_to", "disconnect_account",
+                     "operationFinished", "failed", "severalFinished", "check_out_several",
+                     "connect_to", "disconnect_account",
                      "projects", "select_project", "refresh", "check_out", "open_layer",
                      "get_updates", "pending", "check_in", "conflicts", "resolve", "discard",
                      "remove_checkout", "push_column", "keep_column_local", "zoom_to",
@@ -1500,6 +1580,12 @@ def _render_dock(shoot, name, width):
     search = dock(FakeController(every_state()))
     search.list_page.search.setText("bridges")
     shoot(search, name + "-no-match")
+
+    several = dock(FakeController(every_state()))
+    several.list_page.start_picking()
+    for ds in (10, 12, 14):
+        several.list_page.cards[ds].tick.click()
+    shoot(several, name + "-several")
 
     offline = dock(FakeController(every_state()[:5], state="error"))
     offline.controller.failed.emit(0, "Offline", "The server did not answer.")

@@ -7,6 +7,7 @@ Everything produced is ASCII. Bad ids, versions or numbers raise ValueError.
 """
 import math
 import re
+from dataclasses import dataclass
 from urllib.parse import quote_plus
 
 from .schema import DEFAULT
@@ -25,6 +26,19 @@ _VERSION = re.compile(r"[0-9]+|2\.[0-9a-f]{32}")
 _VER = "CASE WHEN d.xmin::text='2' THEN '2.'||md5((d.*)::text) ELSE d.xmin::text END"
 
 
+@dataclass(frozen=True)
+class Gallery:
+    """A photo gallery, for the reading functions instead of a dataset id.
+
+    The server touches a photo again when it moves the file to its final storage,
+    so here the version is made of the columns we keep. A photo can outlive its
+    row; those are left out.
+    """
+    id: int
+    dataset: int
+    columns: tuple
+
+
 def encoded_len(sql):
     """Length of ``sql`` inside a URL."""
     return len(quote_plus(sql))
@@ -39,7 +53,13 @@ def _name(col):
 
 
 def _table(ds):
-    return "dataset_%d" % int(ds)
+    return "gallery_%d" % ds.id if isinstance(ds, Gallery) else "dataset_%d" % int(ds)
+
+
+def _ver(ds):
+    if isinstance(ds, Gallery):
+        return "md5(concat_ws('|',%s))" % ",".join("d." + quote_ident(c) for c in ds.columns)
+    return _VER
 
 
 def _id(amigo_id):
@@ -66,8 +86,10 @@ def _bbox(geom, bbox, srid):
         quote_ident(_name(geom)), w, s, e, n, int(srid))
 
 
-def _where(after=None, geom=None, bbox=None, srid=None):
+def _where(ds, after=None, geom=None, bbox=None, srid=None):
     tests = []
+    if isinstance(ds, Gallery):
+        tests.append("source_amigo_id IN (SELECT amigo_id FROM %s)" % _table(ds.dataset))
     if after:
         tests.append("amigo_id>%s" % _id(after))
     if bbox is not None:
@@ -77,7 +99,7 @@ def _where(after=None, geom=None, bbox=None, srid=None):
     return " WHERE " + " AND ".join(tests) if tests else ""
 
 
-def _select_list(cols, geom):
+def _select_list(ds, cols, geom):
     names = ["amigo_id"]
     for col in list(cols) + ([geom] if geom else []):
         if _name(col) not in names:
@@ -85,7 +107,7 @@ def _select_list(cols, geom):
     text = ",".join(quote_ident(name) for name in names)
     if not text.isascii() or encoded_len(text) > 2000:
         text = "*"          # too long for a URL: ask for every column
-    return "%s,%s AS _v" % (text, _VER)
+    return "%s,%s AS _v" % (text, _ver(ds))
 
 
 # -- reads -------------------------------------------------------------------
@@ -93,25 +115,25 @@ def _select_list(cols, geom):
 def select_page(ds, cols, geom=None, after=None, limit=MAX_PAGE, bbox=None, srid=None):
     """Rows in amigo_id order, starting after the id ``after``."""
     return "SELECT %s FROM %s AS d%s ORDER BY amigo_id LIMIT %d" % (
-        _select_list(cols, geom), _table(ds), _where(after, geom, bbox, srid), int(limit))
+        _select_list(ds, cols, geom), _table(ds), _where(ds, after, geom, bbox, srid), int(limit))
 
 
 def select_ids(ds, cols, geom, ids):
     """Full rows for some ids. Split long lists with chunk_ids()."""
     return "SELECT %s FROM %s AS d WHERE amigo_id IN (%s)" % (
-        _select_list(cols, geom), _table(ds), ",".join(_id(i) for i in ids))
+        _select_list(ds, cols, geom), _table(ds), ",".join(_id(i) for i in ids))
 
 
 def manifest(ds, after=None, limit=MANIFEST_PAGE, geom=None, bbox=None, srid=None):
     """One row: m = 'id version,id version,..' in id order (or null), n = count."""
     return ("SELECT string_agg(amigo_id||' '||_v, ',' ORDER BY amigo_id) AS m, count(*) AS n "
             "FROM (SELECT amigo_id, %s AS _v FROM %s AS d%s ORDER BY amigo_id LIMIT %d) s"
-            % (_VER, _table(ds), _where(after, geom, bbox, srid), int(limit)))
+            % (_ver(ds), _table(ds), _where(ds, after, geom, bbox, srid), int(limit)))
 
 
 def versions(ds, ids):
     return "SELECT amigo_id,%s AS _v FROM %s AS d WHERE amigo_id IN (%s)" % (
-        _VER, _table(ds), ",".join(_id(i) for i in ids))
+        _ver(ds), _table(ds), ",".join(_id(i) for i in ids))
 
 
 def srid(ds, geom):
@@ -120,7 +142,7 @@ def srid(ds, geom):
 
 
 def count(ds, geom=None, bbox=None, srid=None):
-    return "SELECT count(*) AS n FROM %s%s" % (_table(ds), _where(None, geom, bbox, srid))
+    return "SELECT count(*) AS n FROM %s%s" % (_table(ds), _where(ds, None, geom, bbox, srid))
 
 
 def chunk_ids(ids, fn, max_len=MAX_SQL):
