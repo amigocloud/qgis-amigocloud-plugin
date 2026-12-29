@@ -233,15 +233,14 @@ class Photos(unittest.TestCase):
         lost, empty, there = self.add(number=1001), self.add(number=1002, data=b""), \
             self.add(number=1003)
         shutil.rmtree(os.path.join(photos.folder(self.file), lost))
-        picture = os.path.join(self.folder, "from a script.jpg")
+        picture = os.path.join(self.folder, "elsewhere.jpg")
         shutil.copy(__file__, picture)
         self.sql("UPDATE data SET filename = ? WHERE amigo_id = ?", picture, there)
         result = self.check_in()
         self.assertEqual(dict(result.rejected), {
-            lost: photos.NO_FILE, empty: "The file of this photo is empty."})
-        self.assertEqual(result.added, 1)
-        self.assertEqual(self.rows()[there][1], "from a script.jpg")
-        self.assertTrue(os.path.exists(picture))
+            lost: photos.NO_FILE, there: photos.NO_FILE,
+            empty: "The file of this photo is empty."})
+        self.assertEqual(result.added, 0)
 
     def replace(self, amigo_id, name="new.jpg", data=b"another"):
         """Choose another file for a photo, as its form does."""
@@ -310,6 +309,26 @@ class Photos(unittest.TestCase):
         self.assertEqual(self.check_in().edited, 1)
         self.assertNotIn(mine, self.server.photos(self.gallery))
         self.assertIn(b"the last", [d for _, d in self.server.gallery(self.gallery).files.values()])
+
+    def test_name_does_not_choose_what_is_sent(self):
+        """The name of a photo from AmigoCloud can be the path of a file here."""
+        secret = os.path.join(self.folder, "secret.txt")
+        Path(secret).write_bytes(b"private")
+        mine, _ = self.server.add_photo(self.gallery, ONE, name=secret)
+        self.check_out()
+        self.sql("UPDATE data SET source_amigo_id = ? WHERE amigo_id = ?", TWO, mine)
+        self.server.delete_photo(self.gallery, mine)
+        self.update()
+        self.assertEqual(self.waiting(), [])        # deleted there: the move is dropped
+        new = self.add()
+        self.sql("UPDATE data SET filename = ? WHERE amigo_id = ?", secret, new)
+        self.assertEqual(self.check_in().rejected, [(new, photos.NO_FILE)])
+        self.assertEqual(self.server.gallery(self.gallery).files, {})
+        for name in ("", ".", "..", None, 5, "../a.jpg", "/a.jpg", "a\\b.jpg", "C:a.jpg",
+                     "\\\\host\\share\\a.jpg", "//host/share/a.jpg", "a\0.jpg"):
+            self.assertFalse(photos.is_name(name), name)
+        for name in ("a.jpg", "ñandú & más.jpg", "a..b.jpg", ".a.jpg", "12:30.jpg"):
+            self.assertTrue(photos.is_name(name), name)
 
     def test_replaced_for_another_row(self):
         mine, _ = self.server.add_photo(self.gallery, ONE)

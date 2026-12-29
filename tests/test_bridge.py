@@ -7,6 +7,7 @@ from dataclasses import replace
 import http.server
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1233,6 +1234,28 @@ class ControllerTest(QgisCase):
         self.assertEqual(len(self.loads()), 2)
         self.assertEqual(self.failures(), [])
 
+    def test_photo_with_a_path_as_its_name(self):
+        """Such a file is not even looked at: neither here nor on another computer."""
+        controller, trees, layer = self.with_photos("a.jpg")
+        from bridge import layers, pictures
+        photo = next(layer.getFeatures())
+        good = layers.photo_file(layer, photo)
+        self.assertTrue(layers.is_photo_file(good))
+        other = self.picture("other.jpg")
+        id_ = photo["amigo_id"]
+        paths = [other, "//host/share/%s/a.jpg" % id_, os.path.join(good, "..", "..", "a.jpg"),
+                 os.path.join(os.path.dirname(good), "..", "..", "x", id_, "a.jpg")]
+        for path in paths:
+            self.assertFalse(layers.is_photo_file(path), path)
+        photo["filename"] = other
+        self.assertIsNone(layers.photo_file(layer, photo))
+        content = pictures._Shown(other, lambda *_: self.fail("asked for it"))
+        problems = []
+        content.errorOccurred.connect(problems.append)
+        content.fetch()
+        wait(lambda: problems, 5, "the refusal")
+        self.assertEqual(content.filePath(), other)
+
     def test_photo_that_cannot_be_shown(self):
         controller, trees, layer = self.with_photos("a.jpg", "b.jpg")
         first, second = layer.getFeatures()
@@ -2442,7 +2465,13 @@ class PackageTest(unittest.TestCase):
         general = dict(metadata["general"])
         self.assertEqual((general["version"], general["qgisminimumversion"],
                           general["qgismaximumversion"], general["experimental"]),
-                         ("2.2.0", "3.40", "4.99", "True"))
+                         ("2.2.1", "3.40", "4.99", "True"))
+        # plugins.qgis.org compares versions as text, and shows the changelog.
+        versions = re.findall(r"(?m)^([0-9][0-9.]*)$", general["changelog"])
+        self.assertEqual(versions[0], general["version"])
+        self.assertEqual(versions, sorted(versions, reverse=True))
+        self.assertGreater(general["version"], "0.18")
+        self.assertTrue(all(re.fullmatch(r"\d+\.\d+\.\d+", v) for v in versions), versions)
         for key in ("name", "description", "about", "author", "email", "repository", "tracker"):
             self.assertTrue(general[key])
         self.assertTrue((self.plugins / "qgis-amigocloud-plugin" / general["icon"]).exists())
