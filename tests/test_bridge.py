@@ -2465,7 +2465,7 @@ class PackageTest(unittest.TestCase):
         general = dict(metadata["general"])
         self.assertEqual((general["version"], general["qgisminimumversion"],
                           general["qgismaximumversion"], general["experimental"]),
-                         ("2.2.1", "3.40", "4.99", "True"))
+                         ("2.2.1", "3.40", "4.99", "False"))
         # plugins.qgis.org compares versions as text, and shows the changelog.
         versions = re.findall(r"(?m)^([0-9][0-9.]*)$", general["changelog"])
         self.assertEqual(versions[0], general["version"])
