@@ -1,5 +1,0 @@
-<RCC>
-    <qresource prefix="/plugins/AmigoCloud" >
-        <file>icon.png</file>
-    </qresource>
-</RCC>

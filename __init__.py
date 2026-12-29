@@ -1,34 +1,10 @@
-# -*- coding: utf-8 -*-
-"""
-/***************************************************************************
- amigocloud
-                                 A QGIS plugin
- amigocloud
-                             -------------------
-        begin                : 2015-09-25
-        copyright            : (C) 2015 by AmigoCloud
-        email                : victor@amigocloud.com
-        git sha              : $Format:%H$
- ***************************************************************************/
+"""AmigoCloud plugin for QGIS.
 
-/***************************************************************************
- *                                                                         *
- *   This program is free software; you can redistribute it and/or modify  *
- *   it under the terms of the GNU General Public License as published by  *
- *   the Free Software Foundation; either version 2 of the License, or     *
- *   (at your option) any later version.                                   *
- *                                                                         *
- ***************************************************************************/
- This script initializes the plugin, making it known to QGIS.
+Keep this file free of imports: the tests import the repository root without
+QGIS, and QGIS itself only needs ``classFactory``.
 """
 
-# noinspection PyPep8Naming
-def classFactory(iface):  # pylint: disable=invalid-name
-    """Load AmigoCloud class from file AmigoCloud.
 
-    :param iface: A QGIS interface instance.
-    :type iface: QgsInterface
-    """
-    #
-    from .amigocloud_q import AmigoCloudQ
-    return AmigoCloudQ(iface)
+def classFactory(iface):  # noqa: N802 (QGIS looks for this exact name)
+    from .plugin import AmigoCloudPlugin
+    return AmigoCloudPlugin(iface)
