@@ -21,13 +21,13 @@ Checking out does not lock a dataset: other people can keep editing it.
 
 ## Requirements
 
-QGIS 3.40 or newer, including QGIS 4. So far it has been tested with QGIS 3.40, 3.44 and 4.4 on
-Linux. Older versions cannot save yes/no fields from the form. The AmigoCloud GDAL driver is not needed.
+QGIS 3.40 or newer, including QGIS 4. It has been tested with QGIS 3.40, 3.44 and 4.4.
+Older versions cannot save yes/no fields from the form. The AmigoCloud GDAL driver is not needed.
 
 ## Install
 
 Download or build `amigocloud.zip`, then in QGIS choose *Plugins > Manage and Install Plugins >
-Install from ZIP*. The plugin is marked experimental.
+Install from ZIP*.
 
 QGIS 4 starts with a copy of your QGIS 3 profile, but without plugins: install the plugin again
 there. Your checked-out datasets come along, with the changes you have not checked in. Check them
