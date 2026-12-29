@@ -48,6 +48,9 @@ class _Shown(QgsExternalStorageFetchedContent):
 
     def fetch(self):
         self.setStatus(_STATUS.Running)
+        if not layers.is_photo_file(self._file):
+            QTimer.singleShot(0, partial(_finish, self, "", photos.NO_FILE))
+            return
         ready = photos.at_hand(self._file)
         if ready:       # not now: the form connects its signals first
             QTimer.singleShot(0, partial(_finish, self, ready, ""))

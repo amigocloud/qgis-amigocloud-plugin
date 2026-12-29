@@ -16,6 +16,7 @@ change the row, but once the first file is in its final storage the server goes 
 showing that one.)
 """
 import hashlib
+import ntpath
 import os
 import re
 import shutil
@@ -63,6 +64,13 @@ def folder(gallery_file):
     return os.path.splitext(gallery_file)[0]
 
 
+def is_name(name):
+    """Whether it is only the name of a file, on any system, and not a way to another
+    folder or computer. Names come from other people."""
+    return isinstance(name, str) and name not in ("", ".", "..") \
+        and not re.search(r"[/\\\0]", name) and not ntpath.splitdrive(name)[0]
+
+
 def split(file):
     """(checkout file of the gallery, photo id, file name) of a path in folder()."""
     rest, name = os.path.split(os.path.normpath(file))
@@ -100,12 +108,12 @@ def place_for(file):
 
 
 def _staged(gallery_file, amigo_id, name):
-    """The file of a photo that was added here, or None."""
-    if not name:
+    """The file of a photo that was added here, or None. Only from the folder of the
+    gallery: a name can come from AmigoCloud, and must not choose what is sent."""
+    if not is_name(name):
         return None
-    here = os.path.join(folder(gallery_file), amigo_id, os.path.basename(name))
-    # A script can also give the path of the picture itself.
-    return next((f for f in (here, name) if os.path.isabs(f) and os.path.isfile(f)), None)
+    here = os.path.join(folder(gallery_file), amigo_id, name)
+    return here if os.path.isfile(here) else None
 
 
 def _digest(file):

@@ -13,7 +13,7 @@ from qgis.gui import QgsLayerTreeViewIndicator, QgsWidgetWrapper
 from qgis.PyQt.QtCore import QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 
-from ._compat import photos, schema as schemas, store
+from ._compat import errors, photos, schema as schemas, store
 
 HOST, PROJECT, DATASET, COLUMNS, FORM = (
     "amigocloud/" + key for key in ("host", "project_id", "dataset_id", "columns", "form"))
@@ -301,9 +301,24 @@ def show_pictures(layer):
 def photo_file(layer, feature):
     """Where the file of a photo is, or will be once it is downloaded."""
     amigo_id, name = feature["amigo_id"], feature[photos.FILE]
-    if not isinstance(amigo_id, str) or not isinstance(name, str) or not name:
+    if not isinstance(amigo_id, str) or not photos.is_name(name):
         return None
     return os.path.join(photos.folder(file_of(layer)), amigo_id, name)
+
+
+def is_photo_file(file):
+    """Whether a path is one of photo_file() for a layer of the project. Does not touch
+    the file: on Windows, already looking at a path can contact another computer."""
+    def plain(path):
+        return os.path.normcase(os.path.normpath(path))
+
+    try:
+        gallery_file, _, name = photos.split(file)
+    except errors.AmigoError:
+        return False
+    return photos.is_name(name) and plain(gallery_file) in {
+        plain(file_of(layer)) for layer in QgsProject.instance().mapLayers().values()
+        if gallery(layer) is not None and is_checkout(layer)}
 
 
 # -- links between datasets ---------------------------------------------------

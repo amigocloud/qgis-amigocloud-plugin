@@ -3,8 +3,8 @@ name=AmigoCloud
 qgisMinimumVersion=3.40
 qgisMaximumVersion=4.99
 description=Check out AmigoCloud datasets, edit them in QGIS and check your changes back in
-about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits. Photo galleries are included.
-version=2.2.0
+about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits. Photo galleries are included. Needs an AmigoCloud account or an access token for a project.
+version=2.2.1
 author=AmigoCloud
 email=support@amigocloud.com
 repository=https://github.com/amigocloud/qgis-amigocloud-plugin
@@ -16,6 +16,8 @@ tags=amigocloud, vector, editing, offline, sync, checkout, photos
 experimental=True
 deprecated=False
 changelog=
+    2.2.1
+    - Safer handling of photo names that contain the path of a file
     2.2.0
     - Photos: see the photos of a row in its form, add, replace and delete them, also offline
     - Select several datasets in the panel and check them out in one go
@@ -28,7 +30,7 @@ changelog=
     - Works with QGIS 4 as well as QGIS 3
     - Fixes a crash after closing a project or moving a layer that has unsent changes
     - Projects opened from another QGIS profile use that profile's own checked-out copy
-    2.0
+    2.0.0
     - Log in with email and password, or use a token
     - New panel that lists the datasets of an AmigoCloud project
     - Check out a dataset, or only the area in the map, as a local copy
