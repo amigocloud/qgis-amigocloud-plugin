@@ -79,6 +79,7 @@ class Change:
     label: str
     error: str = ""             # why the server rejected it last time
     fid: Optional[int] = None   # row in the layer; None when deleted
+    row: str = ""               # of a photo: the amigo_id of the row it belongs to
 
     @property
     def can_be_saved(self):
@@ -266,7 +267,7 @@ class Checkout:
 
     @classmethod
     def create(cls, path, info, schema, srid=4326, bbox=None, host="", project_id=0,
-               project_name="", permission="", schema_hash=None):
+               project_name="", permission="", schema_hash=None, gallery_id=None):
         """A new, empty checkout in state "filling". ``bbox``: (w, s, e, n) or None."""
         names = [c.name.lower() for c in schema.data_columns] + ["amigo_id", "_fid"]
         if schema.geometry:
@@ -287,6 +288,7 @@ class Checkout:
             self.set_meta(
                 format=FORMAT_VERSION, host=host, project_id=project_id,
                 project_name=project_name, dataset_id=info.id, dataset_name=info.name,
+                gallery_id=gallery_id,      # see photos.py
                 geo_type=getattr(info, "geo_type", None) or "",
                 display_field=getattr(info, "display_field", None) or "",
                 read_only=int(bool(getattr(info, "read_only", False))),
@@ -609,6 +611,10 @@ class Checkout:
     def added_ids(self):
         return [r[0] for r in self._db.execute(
             "SELECT amigo_id FROM ac_base WHERE _ac_op = 'I' ORDER BY rowid")]
+
+    def values(self, amigo_id):
+        """{column: value} of a row of the layer, or None."""
+        return self._rows("data", [amigo_id]).get(amigo_id, (None,))[0]
 
     def feature_count(self):
         return self._db.execute("SELECT count(*) FROM data").fetchone()[0]

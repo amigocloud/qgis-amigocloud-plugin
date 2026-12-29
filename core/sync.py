@@ -188,6 +188,15 @@ def _new_columns(client, checkout, info):
     return None
 
 
+def _source(checkout):
+    """What sqlgen reads this checkout from."""
+    meta = checkout.meta
+    if meta.get("gallery_id"):
+        return sqlgen.Gallery(meta["gallery_id"], meta["dataset_id"],
+                              tuple(c.name for c in checkout.schema.data_columns))
+    return meta["dataset_id"]
+
+
 def _area(checkout):
     meta = checkout.meta
     return {"geom": checkout.schema.geometry, "bbox": meta["bbox"], "srid": meta["srid"]}
@@ -195,7 +204,7 @@ def _area(checkout):
 
 def _manifest(client, checkout, cancelled):
     """{amigo_id: version} of the rows on the server (inside the area)."""
-    ds, area = checkout.meta["dataset_id"], _area(checkout)
+    ds, area = _source(checkout), _area(checkout)
     out, after = {}, None
     while True:
         _check(cancelled)
@@ -277,7 +286,7 @@ def _sync_rows(client, checkout, progress, cancelled, text=""):
 
 def _pages(client, checkout, first, cancelled):
     """Pages of rows in id order from ``first`` on, smaller when they fail."""
-    ds, schema, area = checkout.meta["dataset_id"], checkout.schema, _area(checkout)
+    ds, schema, area = _source(checkout), checkout.schema, _area(checkout)
     after = "%032x" % (int(first, 16) - 1) if int(first, 16) else None
     size = PAGE_ROWS
     while True:
@@ -299,7 +308,7 @@ def _pages(client, checkout, first, cancelled):
 
 def _by_id(client, checkout, ids, cancelled=_never):
     """Yield (number done, (rows, ids that do not exist))."""
-    ds, schema = checkout.meta["dataset_id"], checkout.schema
+    ds, schema = _source(checkout), checkout.schema
 
     def query(part):
         return sqlgen.select_ids(ds, schema.data_columns, schema.geometry, part)

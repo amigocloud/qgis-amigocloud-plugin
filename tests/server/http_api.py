@@ -1,4 +1,5 @@
 """HTTP side of the test server: tokens, routes, limits and injected faults."""
+import hashlib
 import json
 import re
 import secrets
@@ -8,11 +9,13 @@ import sys
 import threading
 import traceback
 import zlib
+from email import message_from_bytes, policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 MAX_REQUEST_LINE = 4094
 MAX_BODY = 1024 * 1024
+MAX_UPLOAD = 20 * 1024 * 1024
 DEFAULT_LIMIT, MAX_LIMIT = 100, 1000
 API = "/api/v1"
 
@@ -90,6 +93,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.answer()
 
+    def do_DELETE(self):  # noqa: N802
+        self.answer()
+
     def answer(self):
         from .server import Request
         state = self.server.state
@@ -110,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(self.raw_requestline.rstrip(b"\r\n")) > MAX_REQUEST_LINE:
             return self.send(request, 400, b"<html><body><h1>Bad Request</h1>"
                              b"Request Line is too large</body></html>", "text/html")
-        if length > MAX_BODY:
+        if length > (MAX_UPLOAD if "/chunked_upload" in url.path else MAX_BODY):
             return self.send(request, 413, b"<html><body><h1>413 Request Entity Too Large</h1>"
                              b"</body></html>", "text/html")
 
@@ -138,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_crash(request)
         elif isinstance(reply.body, bytes):
             self.send(request, reply.status, reply.body, "image/png")
+        elif reply.status == 302:
+            self.send(request, 302, b"", "text/html", location=reply.body)
         else:
             self.send_json(request, reply.status, reply.body)
 
@@ -148,6 +156,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return {}
             return body if isinstance(body, dict) else {}
+        if "multipart" in self.headers.get("Content-Type", ""):
+            form = message_from_bytes(b"Content-Type: " + self.headers["Content-Type"].encode()
+                                      + b"\r\n\r\n" + raw, policy=policy.HTTP)
+            return {part.get_param("name", header="content-disposition"):
+                    part.get_payload(decode=True) if part.get_filename()
+                    else part.get_payload(decode=True).decode("utf-8")
+                    for part in form.iter_parts()}
         return dict(parse_qsl(raw.decode("utf-8", "replace"), keep_blank_values=True))
 
     def send_crash(self, request):
@@ -156,11 +171,13 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, request, status, body):
         self.send(request, status, json.dumps(body).encode(), "application/json")
 
-    def send(self, request, status, body, content_type):
+    def send(self, request, status, body, content_type, location=None):
         request.status = status
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if location:
+            self.send_header("Location", location)
         self.end_headers()
         self.wfile.write(body)
 
@@ -172,6 +189,9 @@ class Handler(BaseHTTPRequestHandler):
         path = path[len(API):].rstrip("/")
         if re.fullmatch(r"/projects/\d+/datasets/\d+/preview\.png", path):
             return Reply(200, preview_png())
+        if path.startswith("/storage/"):        # on the real server this is another host
+            gallery, amigo_id = path.split("/")[2:4]
+            return Reply(200, state.gallery(int(gallery)).storage[amigo_id])
         if path.startswith("/oauth2/") and self.command == "POST":
             return self.oauth(path[len("/oauth2/"):], self.fields)
         bearer = self.headers.get("Authorization", "")
@@ -185,6 +205,12 @@ class Handler(BaseHTTPRequestHandler):
         is_user, self.level = state.tokens[token]
         self.token = token
 
+        match = re.fullmatch(r"/related_tables/(\d+)/(.+)", path)
+        if match:
+            gallery = state.gallery(int(match.group(1)))
+            if gallery is None:
+                raise not_found()
+            return self.gallery(gallery, match.group(2), params)
         match = re.fullmatch(r"/projects/(\d+)(/.*)?", path)
         if not is_user and not match:
             raise Reply(401, {"error_code": "project_token_limit",
@@ -263,8 +289,52 @@ class Handler(BaseHTTPRequestHandler):
             if action == "/relationships":
                 return self.page("/projects/%d/datasets/%d/relationships" % (project, ds.id),
                                  params, state.relationships(ds))
+            if action == "/related_tables":
+                return self.page("/projects/%d/datasets/%d/related_tables" % (project, ds.id),
+                                 params, state.related_tables(ds, self.base))
             if action == "/style":
                 return Reply(200, {"style": ds.style})
+        raise not_found()
+
+    def gallery(self, gallery, action, params):
+        state = self.server.state
+        if action == "schema" and self.command == "GET":
+            return Reply(200, {"schema": gallery.columns})
+        file = re.fullmatch(r"files/(\w+)/(\w+)/([^/]+)", action)
+        if file and self.command == "GET":
+            row, amigo_id, name = file.group(1), file.group(2), unquote(file.group(3))
+            known = state.photos(gallery.id).get(amigo_id)
+            if not known or (known["source_amigo_id"], known["filename"]) != (row, name):
+                raise Reply(404, {"detail": "Not found."})
+            if amigo_id in gallery.storage and not params:
+                return Reply(302, "%s/storage/%d/%s" % (self.base, gallery.id, amigo_id))
+            return Reply(200, preview_png() if params else gallery.files[amigo_id][1])
+        if self.level not in ("EDIT", "ADMIN"):
+            raise Reply(403, {"detail": "You do not have permission to perform this action."})
+        if state._datasets[gallery.dataset_id].info.get("read_only"):
+            raise Reply(400, {"detail": "Dataset is read only"})
+        if action == "entries" and self.command == "DELETE":
+            if not state.delete_photo(gallery.id, params.get("amigo_id")):
+                raise Reply(404, {"detail": "Entry not found"})
+            return Reply(200, {"state_hash": make_secret()})
+        if action == "chunked_upload" and self.command == "POST":
+            upload = self.fields.get("upload_id") or make_secret()
+            held = gallery.uploads.setdefault(upload, bytearray())
+            first = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", self.headers.get("Content-Range", ""))
+            if not first or int(first.group(1)) != len(held):
+                raise Reply(400, {"detail": "Offsets do not match"})
+            held += self.fields["datafile"]
+            return Reply(200, {"upload_id": upload, "offset": len(held), "expires": ""})
+        if action == "chunked_upload/complete" and self.command == "POST":
+            fields = dict(self.fields)
+            held = gallery.uploads.pop(fields.pop("upload_id"), None)
+            if held is None or hashlib.md5(held).hexdigest() != fields.pop("md5"):
+                raise Reply(400, {"detail": "md5 checksum does not match"})
+            amigo_id, name = state.add_photo(
+                gallery.id, fields.pop("source_amigo_id"), held, fields.pop("filename"),
+                fields.pop("amigo_id", None), **fields)
+            return Reply(200, {"amigo_id": amigo_id, "filename": name,
+                               "state_hash": make_secret()})
         raise not_found()
 
     @staticmethod

@@ -4,8 +4,8 @@ In QGIS the plugin is one package (``amigocloud.bridge``); the tests run from
 the repository root, where ``bridge`` and ``core`` are top-level packages.
 """
 if __package__ == "bridge":
-    from core import api, errors, links, login, schema, store, sync
+    from core import api, errors, links, login, photos, schema, store, sync
 else:
-    from ..core import api, errors, links, login, schema, store, sync
+    from ..core import api, errors, links, login, photos, schema, store, sync
 
-__all__ = ["api", "errors", "links", "login", "schema", "store", "sync"]
+__all__ = ["api", "errors", "links", "login", "photos", "schema", "store", "sync"]

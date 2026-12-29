@@ -3,8 +3,8 @@ name=AmigoCloud
 qgisMinimumVersion=3.40
 qgisMaximumVersion=4.99
 description=Check out AmigoCloud datasets, edit them in QGIS and check your changes back in
-about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits.
-version=2.1.0
+about=Connect to an AmigoCloud project, check out a dataset as a local copy, edit it with the normal QGIS tools (also without internet), review your changes and check them in. Other people's updates are merged with yours, conflicts are shown side by side, and columns added or removed on AmigoCloud are followed without losing your edits. Photo galleries are included.
+version=2.2.0
 author=AmigoCloud
 email=support@amigocloud.com
 repository=https://github.com/amigocloud/qgis-amigocloud-plugin
@@ -12,10 +12,13 @@ tracker=https://github.com/amigocloud/qgis-amigocloud-plugin/issues
 homepage=https://github.com/amigocloud/qgis-amigocloud-plugin
 category=Web
 icon=icon.png
-tags=amigocloud, vector, editing, offline, sync, checkout
+tags=amigocloud, vector, editing, offline, sync, checkout, photos
 experimental=True
 deprecated=False
 changelog=
+    2.2.0
+    - Photos: see the photos of a row in its form, add, replace and delete them, also offline
+    - Select several datasets in the panel and check them out in one go
     2.1.0
     - Related records: links between AmigoCloud datasets become QGIS relations
     - Choose the linked row by its name, and see the rows linked to it in its form

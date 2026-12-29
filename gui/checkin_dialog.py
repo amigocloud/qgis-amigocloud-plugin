@@ -384,15 +384,17 @@ class CheckinDialog(theme.Themed, QDialog):
                                        and not self.unread)
 
     def zoom(self):
-        self.controller.zoom_to(self.ds, self._current_change().amigo_id)
+        change = self._current_change()
+        self.controller.zoom_to(self.ds, change.row or change.amigo_id)     # a photo: its row
 
     def _on_double_click(self, *_):
         if self.show_button.isEnabled():
             self.zoom()
 
     def discard(self):
-        change, text = self._current_change(), ("The row goes back to what AmigoCloud has. This "
-                                                "can't be undone.")
+        change = self._current_change()
+        text = "The %s goes back to what AmigoCloud has. This can't be undone." % (
+            "photo" if change.row else "row")
         if change.op == "D" and has_own_columns(self._row()):
             text += " " + OWN_COLUMNS_LOST
         if save_first(self.controller, self.ds, self.name, self) and widgets.ask(

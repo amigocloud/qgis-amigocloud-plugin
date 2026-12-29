@@ -6,16 +6,20 @@ from pathlib import Path
 
 from qgis.core import (
     QgsApplication, QgsDataProvider, QgsDefaultValue, QgsEditorWidgetSetup, QgsFieldConstraints,
-    QgsFillSymbol, QgsLayerTree, QgsLineSymbol, QgsMarkerSymbol, QgsProject, QgsProviderRegistry,
-    QgsRelation, QgsSingleSymbolRenderer, QgsVectorLayer, QgsWkbTypes)
-from qgis.gui import QgsLayerTreeViewIndicator
+    QgsFillSymbol, QgsLayerTree, QgsLineSymbol, QgsMarkerSymbol, QgsProject, QgsProperty,
+    QgsPropertyCollection, QgsProviderRegistry, QgsRelation, QgsSingleSymbolRenderer,
+    QgsVectorLayer, QgsWkbTypes)
+from qgis.gui import QgsLayerTreeViewIndicator, QgsWidgetWrapper
 from qgis.PyQt.QtCore import QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 
-from ._compat import schema as schemas, store
+from ._compat import photos, schema as schemas, store
 
 HOST, PROJECT, DATASET, COLUMNS, FORM = (
     "amigocloud/" + key for key in ("host", "project_id", "dataset_id", "columns", "form"))
+# Layers of photos have these too: their gallery, and where their form finds the pictures.
+GALLERY, PICTURES = "amigocloud/gallery_id", "amigocloud/pictures"
+STORAGE = "AmigoCloud"          # the type of pictures.PhotoStorage
 # Goes up when _widget() changes; layers from before then are set up again.
 FORM_VERSION = 3
 RELATION = "amigocloud_"        # how the ids of our relations start
@@ -58,6 +62,20 @@ def identity(layer):
         return None
 
 
+def gallery(layer):
+    """The id of the photo gallery the layer shows; None for the dataset itself."""
+    try:
+        return int(layer.customProperty(GALLERY, ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def file_of(layer):
+    """The checkout file that one of our layers belongs to."""
+    path, number = checkout_path(*identity(layer)), gallery(layer)
+    return path if number is None else photos.gallery_path(path, number)
+
+
 def is_checkout(layer):
     """True if the layer shows a local copy, or did until the file went missing.
 
@@ -68,7 +86,7 @@ def is_checkout(layer):
     if not known or layer.providerType() != "ogr":
         return False
     path = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("path") or ""
-    wanted = checkout_path(*known)
+    wanted = file_of(layer)
     if not layer.isValid():
         return os.path.basename(path) == os.path.basename(wanted)
     return os.path.realpath(path) == os.path.realpath(wanted)
@@ -87,18 +105,20 @@ def adopt():
         if not known or layer.providerType() != "ogr" or is_checkout(layer):
             continue
         path = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("path") or ""
-        wanted = checkout_path(*known)
+        wanted = file_of(layer)
         if Path(path).parts[-4:] != Path(wanted).parts[-4:]:
             continue        # not a copy of ours, see is_checkout()
         if not os.path.exists(wanted):
             missing.append(layer.name())
         elif not layer.isEditable():
             reopen(layer, wanted)
+            show_pictures(layer)
     return missing
 
 
 def find(host, project_id, ds=None):
-    """Our layers in the open QGIS project, for one dataset or the whole project."""
+    """Our layers in the open QGIS project, for one dataset or the whole project. The
+    layers of its photos are among them."""
     return [layer for layer in QgsProject.instance().mapLayers().values()
             if is_checkout(layer) and identity(layer)[:2] == (host, project_id)
             and ds in (None, identity(layer)[2])]
@@ -107,7 +127,7 @@ def find(host, project_id, ds=None):
 # -- loading ------------------------------------------------------------------
 
 def load(path, name, host, project_id, ds, project_name, schema, can_edit,
-         style=None, display_field=""):
+         style=None, display_field="", gallery_id=None):
     """Add the checkout to the QGIS project, in the group of its AmigoCloud project."""
     layer = QgsVectorLayer(source_uri(path), name, "ogr")
     if not layer.isValid():
@@ -119,6 +139,10 @@ def load(path, name, host, project_id, ds, project_name, schema, can_edit,
     layer.setCustomProperty(FORM, FORM_VERSION)
     _hide_row_number(layer)
     configure(layer, [c.name for c in schema.columns], schema)
+    if gallery_id is not None:
+        layer.setCustomProperty(GALLERY, gallery_id)
+        _hide(layer, "amigo_id")
+        show_pictures(layer)
     if display_field and layer.fields().indexOf(display_field) >= 0:
         layer.setDisplayExpression('"%s"' % display_field.replace('"', '""'))
     apply_style(layer, style)
@@ -196,7 +220,11 @@ def reload_data(layer):
 # -- fields -------------------------------------------------------------------
 
 def _hide_row_number(layer):
-    index = layer.fields().indexOf("_fid")
+    _hide(layer, "_fid")
+
+
+def _hide(layer, name):
+    index = layer.fields().indexOf(name)
     if index < 0:
         return
     layer.setEditorWidgetSetup(index, QgsEditorWidgetSetup("Hidden", {}))
@@ -204,7 +232,7 @@ def _hide_row_number(layer):
     table.update(layer.fields())
     columns = table.columns()
     for column in columns:
-        if column.name == "_fid":
+        if column.name == name:
             column.hidden = True
     table.setColumns(columns)
     layer.setAttributeTableConfig(table)
@@ -240,6 +268,44 @@ def configure(layer, names, schema):
     layer.setEditFormConfig(form)
 
 
+# -- photos -------------------------------------------------------------------
+
+def show_pictures(layer):
+    """Show the photo itself in the form, not only the name of its file. Also when the
+    files are at another place now. A widget that the user chose is left alone."""
+    index = layer.fields().indexOf(photos.FILE)
+    setup = layer.editorWidgetSetup(index)
+    ours = setup.config().get("StorageType") == STORAGE
+    if index < 0 or not ours and setup.type() != "TextEdit":
+        return
+    # In the file only the name is kept. Together with this it is a place that no two
+    # photos share, even if they have the same name.
+    place = "'%s/' || \"amigo_id\"" % Path(photos.folder(file_of(layer))).as_posix() \
+        .replace("\\", "\\\\").replace("'", "''")
+    if ours and layer.customProperty(PICTURES) == place:
+        return
+    settings, names = QgsPropertyCollection(), QgsWidgetWrapper.Property
+    settings.setProperty(names.RootPath, QgsProperty.fromExpression(place))
+    settings.setProperty(names.StorageUrl, QgsProperty.fromExpression(
+        place + " || '/' || file_name(@selected_file_path)"))
+    layer.setEditorWidgetSetup(index, QgsEditorWidgetSetup("ExternalResource", {
+        "StorageType": STORAGE, "StorageMode": 0, "RelativeStorage": 2, "FileWidget": True,
+        "FileWidgetButton": True, "UseLink": False, "DocumentViewer": 1,
+        "DocumentViewerWidth": 0, "DocumentViewerHeight": 300,
+        "FileWidgetFilter": "Photos (*.jpg *.jpeg *.png *.gif *.webp *.heic *.tif *.tiff);;"
+                            "All files (*)",
+        "PropertyCollection": settings.toVariant(QgsWidgetWrapper.propertyDefinitions())}))
+    layer.setCustomProperty(PICTURES, place)
+
+
+def photo_file(layer, feature):
+    """Where the file of a photo is, or will be once it is downloaded."""
+    amigo_id, name = feature["amigo_id"], feature[photos.FILE]
+    if not isinstance(amigo_id, str) or not isinstance(name, str) or not name:
+        return None
+    return os.path.join(photos.folder(file_of(layer)), amigo_id, name)
+
+
 # -- links between datasets ---------------------------------------------------
 
 def relate(going=()):
@@ -256,7 +322,7 @@ def relate(going=()):
             if layer.id() not in going and is_checkout(layer)]
     first = {}
     for layer in ours:
-        if layer.isValid():
+        if layer.isValid() and gallery(layer) is None:
             first.setdefault(identity(layer), layer)
 
     wanted = {}

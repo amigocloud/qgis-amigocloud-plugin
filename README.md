@@ -14,6 +14,8 @@ normal QGIS tools, and check your changes back in.
   layer keeps its style. Project administrators can also add a column made in QGIS to AmigoCloud.
 - **Related records.** When datasets are linked on AmigoCloud, the form of a row lists the rows
   linked to it, and you choose a linked row by its name.
+- **Photos.** The form of a row shows the photos of its AmigoCloud galleries. Add, replace and
+  delete them like rows, also without internet, and check them in with your other changes.
 
 Checking out does not lock a dataset: other people can keep editing it.
 
@@ -39,7 +41,8 @@ in from one of the two and continue there; the copies do not follow each other.
    (`https://app.amigocloud.com/dashboard/#/project-dashboard/<number>/datasets`). A login can do
    everything your account can; a project token only gives access to one project, which is better
    on a shared computer.
-3. Click **Check out** on a dataset. It is added to the map.
+3. Click **Check out** on a dataset. It is added to the map. To get many at once, click **Select
+   several** above the list and tick them.
 4. Edit the layer and save the edits in QGIS as usual. The panel, and a badge next to the layer,
    count the changes that are not on AmigoCloud yet.
 5. Click **Check in**, review the changes, and send them.
@@ -59,7 +62,28 @@ its name.
 - Deleting a row does not change the rows linked to it in QGIS. AmigoCloud does that when you check
   in: it empties their link, or deletes them if the link is required. The review tells you when
   rows will be deleted. Then click **Get updates** on the other dataset.
-- Photos and other files attached to rows are not included.
+
+### Photos
+
+A dataset with a photo gallery gets a second layer: the list of its photos, named after the gallery.
+Open the form of a row of the dataset to see the photos of that row.
+
+- **Add a photo:** in the photo section of the form, click the pencil to start editing, then **Add
+  child feature**. Choose the file with the **…** button. Save the edits of both layers.
+- **Replace a photo:** choose another file for it. The new photo gets the date and place stored in
+  the new file; those of the old photo are not kept. A photo cannot be moved to another row; delete
+  it there and add it again.
+- **Delete a photo:** remove it from the photo section, or from the photo layer.
+- **See it in full size:** right-click the photo in the list next to it, or in the attribute table
+  of the photo layer, and choose *Open photo in full size*.
+
+Photos are sent when you click **Check in**, with the time and place stored in the picture. The file
+you chose is copied, so you may move or delete the original. Pictures of photos on AmigoCloud are
+downloaded in a small size when you first look at them, and can be seen without internet after that.
+
+A photo of a row you added needs that row on AmigoCloud: check in both, or the row first. New
+galleries are made on AmigoCloud, and appear here after **Get updates**. When you check out only the
+area in the map, the list still has the photos of the whole dataset.
 
 ### Dates and empty values
 
